@@ -42,6 +42,20 @@ test('change summary lists only what changed', () => {
   ]);
 });
 
+test('change summary reports stage index changes even with equal DPIs', () => {
+  const base = clone(sample);
+  base.dpiStages = [800, 800, 1600];
+  base.defaultStage = 0;
+  base.shiftStage = 0;
+  const after = clone(base);
+  after.defaultStage = 1;
+  after.shiftStage = 1;
+  assertEquals(summarizeChanges(base, after), [
+    'Starting DPI: Stage 1 → Stage 2 (800 DPI)',
+    'Sniper DPI: Stage 1 → Stage 2 (800 DPI)',
+  ]);
+});
+
 test('DPI snaps to the sensor range in 50s', () => {
   assertEquals(snapDpi(1624), 1600);
   assertEquals(snapDpi(1625), 1650);

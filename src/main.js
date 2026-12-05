@@ -60,12 +60,14 @@ async function busy(fn) {
   if (state.busy) return;
   state.busy = true;
   document.body.setAttribute('aria-busy', 'true');
+  $('editor').inert = true;
   try {
     await fn();
   } catch (err) {
     toast(String(err), 'error');
   } finally {
     state.busy = false;
+    $('editor').inert = false;
     document.body.removeAttribute('aria-busy');
   }
 }
@@ -173,13 +175,16 @@ function renderEditor() {
   $('readonly-notice').hidden = !state.readOnly;
   $('profile-title').textContent = profileName(state.address);
   $('profile-sub').textContent = s.name && s.name !== 'PROFILE_NAME_DEFAULT' ? s.name : '';
+  const canActivate = state.info?.mode === 'onboard' && state.address !== state.info.currentProfile;
+  $('btn-activate').hidden = !canActivate;
+  $('btn-activate').disabled = false;
   renderStages();
   renderRate();
   renderBindings();
   renderZones();
   renderRaw();
   for (const input of $('editor').querySelectorAll('input, select, button')) {
-    if (input.closest('.raw') || input.closest('[role="tablist"]')) continue;
+    if (input.closest('.raw') || input.closest('[role="tablist"]') || input.id === 'btn-activate') continue;
     if (state.readOnly) input.disabled = true;
   }
   renderSaveBar();
@@ -190,6 +195,11 @@ function renderStages() {
   $('stages').replaceChildren(...s.dpiStages.map((dpi, i) => {
     const input = el('input', { type: 'number', min: DPI.min, max: DPI.max, step: DPI.step, value: dpi });
     input.setAttribute('aria-label', `Stage ${i + 1} DPI`);
+    input.addEventListener('input', () => {
+      if (input.value === '') return;
+      s.dpiStages[i] = snapDpi(input.value);
+      renderSaveBar();
+    });
     input.addEventListener('change', () => {
       s.dpiStages[i] = snapDpi(input.value);
       renderEditor();
@@ -282,6 +292,7 @@ function renderBindings() {
       sel.append(el('optgroup', { label: group }, ...opts.map(([value, label]) => el('option', { value, textContent: label }))));
     }
     sel.value = curValue ?? 'cur';
+    sel.disabled = state.readOnly;
     sel.addEventListener('change', async () => {
       if (sel.value === 'cur') return;
       if (sel.value === 'orig') list[i] = clone(orig[i]);
@@ -299,32 +310,75 @@ function renderBindings() {
   $('bindings').replaceChildren(...rows);
 }
 
+const KEY_CHOICES = Object.entries(USAGE_NAME)
+  .map(([usage, label]) => [Number(usage), label])
+  .sort((a, b) => a[1].localeCompare(b[1], undefined, { numeric: true }));
+
 function captureKeys() {
   const dlg = $('keycap');
   const preview = $('keycap-preview');
   const ok = $('keycap-ok');
+  const keySel = $('keycap-key');
+  const modBoxes = [
+    [$('keycap-mod-ctrl'), MOD.ctrl],
+    [$('keycap-mod-shift'), MOD.shift],
+    [$('keycap-mod-alt'), MOD.alt],
+    [$('keycap-mod-win'), MOD.win],
+  ];
+  if (keySel.options.length === 0) {
+    keySel.append(
+      el('option', { value: '', textContent: 'Choose a key…' }),
+      ...KEY_CHOICES.map(([usage, label]) => el('option', { value: String(usage), textContent: label })),
+    );
+  }
   let picked = null;
-  preview.textContent = 'Waiting…';
-  ok.disabled = true;
-  const onKey = e => {
-    if (e.code === 'Escape' && !e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) return; // cancels
-    e.preventDefault();
-    const modifiers = (e.ctrlKey ? MOD.ctrl : 0) | (e.shiftKey ? MOD.shift : 0) | (e.altKey ? MOD.alt : 0) | (e.metaKey ? MOD.win : 0);
-    const usage = KEY_USAGE[e.code];
+  const syncManual = (modifiers, usage) => {
+    for (const [box, bit] of modBoxes) box.checked = Boolean(modifiers & bit);
+    keySel.value = usage ? String(usage) : '';
+  };
+  const updatePicked = (modifiers, usage) => {
     if (!usage) {
+      picked = null;
       const mods = modifierNames(modifiers);
-      preview.textContent = mods.length ? `${mods.join(' + ')} + …` : 'That key can’t be assigned';
+      preview.textContent = mods.length ? `${mods.join(' + ')} + …` : 'Waiting…';
+      ok.disabled = true;
       return;
     }
     picked = { kind: 'key', modifiers, key: usage };
     preview.textContent = [...modifierNames(modifiers), USAGE_NAME[usage]].join(' + ');
     ok.disabled = false;
   };
+  const onManual = () => {
+    const modifiers = modBoxes.reduce((acc, [box, bit]) => (box.checked ? acc | bit : acc), 0);
+    const usage = Number(keySel.value) || 0;
+    updatePicked(modifiers, usage);
+  };
+  syncManual(0, 0);
+  updatePicked(0, 0);
+  const onKey = e => {
+    if (e.target.closest('.keycap-manual')) return;
+    if (e.code === 'Escape' && !e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) return; // cancels
+    e.preventDefault();
+    const modifiers = (e.ctrlKey ? MOD.ctrl : 0) | (e.shiftKey ? MOD.shift : 0) | (e.altKey ? MOD.alt : 0) | (e.metaKey ? MOD.win : 0);
+    const usage = KEY_USAGE[e.code];
+    if (!usage) {
+      syncManual(modifiers, 0);
+      const mods = modifierNames(modifiers);
+      preview.textContent = mods.length ? `${mods.join(' + ')} + …` : 'That key can’t be assigned';
+      return;
+    }
+    syncManual(modifiers, usage);
+    updatePicked(modifiers, usage);
+  };
   dlg.addEventListener('keydown', onKey);
+  keySel.addEventListener('change', onManual);
+  for (const [box] of modBoxes) box.addEventListener('change', onManual);
   dlg.returnValue = '';
   dlg.showModal();
   return new Promise(resolve => dlg.addEventListener('close', () => {
     dlg.removeEventListener('keydown', onKey);
+    keySel.removeEventListener('change', onManual);
+    for (const [box] of modBoxes) box.removeEventListener('change', onManual);
     resolve(dlg.returnValue === 'ok' ? picked : null);
   }, { once: true }));
 }
@@ -461,6 +515,14 @@ $('btn-onboard').addEventListener('click', () => busy(async () => {
   await api.setOnboardMode(true);
   toast('The mouse now uses its own memory.');
   await refresh();
+}));
+$('btn-activate').addEventListener('click', () => busy(async () => {
+  const addr = state.address;
+  await api.setCurrentProfile(addr);
+  state.info.currentProfile = addr;
+  toast(`${profileName(addr)} is now active on the mouse.`);
+  renderRail();
+  renderEditor();
 }));
 $('btn-add-stage').addEventListener('click', () => {
   const s = state.edited;

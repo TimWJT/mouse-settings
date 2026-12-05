@@ -3,6 +3,7 @@
 use crate::error::Error;
 
 pub const REPORT_LEN: usize = 20;
+pub const REPORT_LEN_SHORT: usize = 7;
 pub type Report = [u8; REPORT_LEN];
 
 pub const LOGITECH_VID: u16 = 0x046D;
@@ -74,6 +75,6 @@ impl Transport for HidapiTransport {
             .device
             .read_timeout(&mut buf, timeout_ms)
             .map_err(|e| Error::Connection(format!("read failed: {e}")))?;
-        Ok((n == REPORT_LEN).then_some(buf))
+        Ok((n == REPORT_LEN || n == REPORT_LEN_SHORT).then_some(buf))
     }
 }

@@ -244,3 +244,27 @@ fn a_failure_mid_write_names_the_backup() {
     assert!(matches!(err, Error::AfterWrite { .. }), "{err:?}");
     assert!(err.to_string().contains("profile-1-7.bin"), "{err}");
 }
+
+#[test]
+fn short_error_reports_are_decoded_without_timing_out() {
+    struct ShortErr(Option<crate::hidpp::Report>);
+    impl Transport for ShortErr {
+        fn write(&mut self, req: &crate::hidpp::Report) -> Result<(), Error> {
+            let mut r = [0u8; crate::hidpp::REPORT_LEN];
+            r[0] = crate::hidpp::REPORT_ID_SHORT;
+            r[1] = crate::hidpp::DEVICE_WIRED;
+            r[2] = 0xFF;
+            r[3] = req[2];
+            r[4] = req[3];
+            r[5] = 0x08; // busy
+            self.0 = Some(r);
+            Ok(())
+        }
+        fn read(&mut self, _timeout_ms: i32) -> Result<Option<crate::hidpp::Report>, Error> {
+            Ok(self.0.take())
+        }
+    }
+    let mut h = Hidpp::new(ShortErr(None));
+    let err = h.feature_index(0x8100).unwrap_err();
+    assert_eq!(err, Error::Device { feature: 0x0000, function: 0, code: 0x08 });
+}

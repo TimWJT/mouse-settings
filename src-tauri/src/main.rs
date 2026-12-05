@@ -78,6 +78,11 @@ async fn set_onboard_mode(app: State<'_, App>, onboard: bool) -> Result<(), Stri
 }
 
 #[tauri::command]
+async fn set_current_profile(app: State<'_, App>, address: u16) -> Result<(), String> {
+    Ok(app.worker.run(move |m| m.set_current_profile(address)).await?)
+}
+
+#[tauri::command]
 fn list_backups(app: State<'_, App>) -> Vec<backup::BackupEntry> {
     backup::list(&app.backups)
 }
@@ -108,6 +113,7 @@ fn main() {
             read_profile,
             save_profile,
             set_onboard_mode,
+            set_current_profile,
             list_backups,
             restore_backup,
         ])

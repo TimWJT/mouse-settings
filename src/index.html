@@ -48,7 +48,10 @@
 
       <div id="editor" hidden>
         <header class="page-head">
-          <h1 id="profile-title">Profile 1</h1>
+          <div class="page-head-row">
+            <h1 id="profile-title">Profile 1</h1>
+            <button type="button" class="btn small" id="btn-activate" hidden>Use this profile</button>
+          </div>
           <p class="page-sub" id="profile-sub"></p>
         </header>
 
@@ -123,8 +126,20 @@
   <dialog id="keycap">
     <form method="dialog">
       <h2>Press the keys</h2>
-      <p class="hint">Hold any of Ctrl, Shift, Alt or Win, then press a key.</p>
+      <p class="hint">Hold any of Ctrl, Shift, Alt or Win, then press a key — or pick below for keys Windows intercepts (Esc, Alt+Tab, Win).</p>
       <p class="keycap-preview" id="keycap-preview">Waiting…</p>
+      <div class="keycap-manual">
+        <div class="keycap-mods" role="group" aria-label="Modifiers">
+          <label class="check"><input type="checkbox" id="keycap-mod-ctrl"> Ctrl</label>
+          <label class="check"><input type="checkbox" id="keycap-mod-shift"> Shift</label>
+          <label class="check"><input type="checkbox" id="keycap-mod-alt"> Alt</label>
+          <label class="check"><input type="checkbox" id="keycap-mod-win"> Win</label>
+        </div>
+        <label class="field">
+          <span>Key</span>
+          <select id="keycap-key"></select>
+        </label>
+      </div>
       <div class="dialog-actions">
         <button class="btn" value="cancel">Cancel</button>
         <button class="btn primary" value="ok" id="keycap-ok" disabled>Use these keys</button>

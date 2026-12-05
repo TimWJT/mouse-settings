@@ -17,6 +17,7 @@ const live = {
   readProfile: address => invoke('read_profile', { address }),
   saveProfile: (address, base, settings) => invoke('save_profile', { address, base, settings }),
   setOnboardMode: onboard => invoke('set_onboard_mode', { onboard }),
+  setCurrentProfile: address => invoke('set_current_profile', { address }),
   listBackups: () => invoke('list_backups'),
   restoreBackup: file => invoke('restore_backup', { file }),
 };
@@ -25,6 +26,7 @@ const live = {
 
 const store = { 1: clone(sample), 2: clone(sample), 257: clone(sample) };
 let mode = 'onboard';
+let currentProfile = 1;
 const backups = [];
 const wait = ms => new Promise(r => setTimeout(r, ms));
 
@@ -42,7 +44,7 @@ const preview = {
         { address: 2, enabled: false, writable: true },
         { address: 257, enabled: true, writable: false },
       ],
-      currentProfile: 1,
+      currentProfile,
     };
   },
   async readProfile(address) {
@@ -61,6 +63,10 @@ const preview = {
   async setOnboardMode(onboard) {
     await wait(100);
     mode = onboard ? 'onboard' : 'host';
+  },
+  async setCurrentProfile(address) {
+    await wait(100);
+    currentProfile = address;
   },
   async listBackups() {
     return backups.map(({ data, ...rest }) => rest);

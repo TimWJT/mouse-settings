@@ -243,11 +243,21 @@ impl<T: Transport> Mouse<T> {
         }
         self.check_writable(address)?;
         let before = self.read_profile(address)?;
-        let changed = new.diff(&before).len();
+        self.write_profile_checked(address, &before, new, backup)
+    }
+
+    fn write_profile_checked(
+        &mut self,
+        address: u16,
+        before: &ProfileImage,
+        new: &ProfileImage,
+        backup: impl FnOnce(&ProfileImage) -> Result<String, Error>,
+    ) -> Result<WriteReport, Error> {
+        let changed = new.diff(before).len();
         if changed == 0 {
             return Ok(WriteReport { backup_file: None, bytes_changed: 0, reloaded: false });
         }
-        let backup_file = backup(&before)?;
+        let backup_file = backup(before)?;
 
         // From here on the profile may be half-written, so every error names the backup.
         let after_write = |cause: Error| Error::AfterWrite { cause: Box::new(cause), backup: backup_file.clone() };
@@ -275,6 +285,7 @@ impl<T: Transport> Mouse<T> {
         wanted: &Settings,
         backup: impl FnOnce(&ProfileImage) -> Result<String, Error>,
     ) -> Result<WriteReport, Error> {
+        self.check_writable(address)?;
         let current = self.read_profile(address)?;
         if &current.settings() != base {
             return Err(Error::Refused(
@@ -282,7 +293,7 @@ impl<T: Transport> Mouse<T> {
             ));
         }
         let new = current.with_settings(wanted)?;
-        self.write_profile(address, &new, backup)
+        self.write_profile_checked(address, &current, &new, backup)
     }
 }
 

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use crate::error::Error;
 pub use transport::{Report, Transport, REPORT_LEN};
 
+pub const REPORT_ID_SHORT: u8 = 0x10;
 pub const REPORT_ID_LONG: u8 = 0x11;
 /// Device index for a mouse plugged in by cable (no receiver in between).
 pub const DEVICE_WIRED: u8 = 0xFF;
@@ -66,7 +67,7 @@ impl<T: Transport> Hidpp<T> {
                 return Err(Error::Timeout { feature, function });
             }
             let Some(r) = self.transport.read(left.as_millis().max(1) as i32)? else { continue };
-            if r[0] != REPORT_ID_LONG || r[1] != DEVICE_WIRED {
+            if (r[0] != REPORT_ID_LONG && r[0] != REPORT_ID_SHORT) || r[1] != DEVICE_WIRED {
                 continue;
             }
             if r[2] == index && r[3] == req[3] {
@@ -74,7 +75,7 @@ impl<T: Transport> Hidpp<T> {
                 out.copy_from_slice(&r[4..]);
                 return Ok(out);
             }
-            if r[2] == 0xFF && r[3] == index && r[4] == req[3] {
+            if (r[2] == 0xFF || r[2] == 0x8F) && r[3] == index && r[4] == req[3] {
                 return Err(Error::Device { feature, function, code: r[5] });
             }
             // Anything else is a notification or someone else's reply: keep waiting.

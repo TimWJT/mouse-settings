@@ -1,5 +1,5 @@
 // Pure data helpers: action catalogue, key names, labels and change summaries.
-// No DOM here, so it can be unit-tested with `deno test`.
+// No DOM here, so it can be unit-tested with `node --test`.
 
 export const MOD = { ctrl: 1, shift: 2, alt: 4, win: 8 };
 
@@ -145,11 +145,17 @@ export function summarizeChanges(before, after, buttonCount = 11) {
     const was = before.dpiStages[before.defaultStage];
     const now = after.dpiStages[after.defaultStage];
     if (was !== now) out.push(`Starting DPI: ${was} → ${now}`);
+    else if (before.defaultStage !== after.defaultStage) {
+      out.push(`Starting DPI: Stage ${before.defaultStage + 1} → Stage ${after.defaultStage + 1} (${now} DPI)`);
+    }
   }
   if (before.shiftStage !== after.shiftStage || !equal(before.dpiStages, after.dpiStages)) {
     const was = before.dpiStages[before.shiftStage];
     const now = after.dpiStages[after.shiftStage];
     if (was !== now) out.push(`Sniper DPI: ${was} → ${now}`);
+    else if (before.shiftStage !== after.shiftStage) {
+      out.push(`Sniper DPI: Stage ${before.shiftStage + 1} → Stage ${after.shiftStage + 1} (${now} DPI)`);
+    }
   }
   for (const [list, layer] of [['buttons', ''], ['gshiftButtons', ' (G-Shift)']]) {
     for (let i = 0; i < buttonCount; i++) {
