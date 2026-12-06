@@ -55,8 +55,10 @@ const preview = {
     await wait(500);
     if (!equal(store[address], base)) throw new Error('Nothing was written: the profile on the mouse changed since it was loaded.');
     if (equal(store[address], settings)) return { backupFile: null, bytesChanged: 0, reloaded: false };
-    const file = `profile-${address}-${Math.floor(Date.now() / 1000)}.bin`;
-    backups.unshift({ file, address, savedAt: Math.floor(Date.now() / 1000), data: clone(store[address]) });
+    let stamp = Math.floor(Date.now() / 1000);
+    while (backups.some(x => x.file === `profile-${address}-${stamp}.bin`)) stamp += 1;
+    const file = `profile-${address}-${stamp}.bin`;
+    backups.unshift({ file, address, savedAt: stamp, data: clone(store[address]) });
     store[address] = clone(settings);
     return { backupFile: file, bytesChanged: 4, reloaded: true };
   },
@@ -73,6 +75,7 @@ const preview = {
   },
   async restoreBackup(file) {
     const b = backups.find(x => x.file === file);
+    if (!b) throw new Error(`${file} isn't a backup file`);
     return preview.saveProfile(b.address, store[b.address], b.data);
   },
 };

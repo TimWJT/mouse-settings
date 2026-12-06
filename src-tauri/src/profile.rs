@@ -141,17 +141,28 @@ impl Lighting {
         match b[0] {
             0x00 if rest_zero(1) => Lighting::Off,
             0x01 if rest_zero(4) => Lighting::Fixed { color: [b[1], b[2], b[3]] },
-            // Byte 6 is the waveform; only the plain one (0) is decoded, others stay Raw
-            // so editing the colour can't silently change the waveform.
-            0x0A if b[6] == 0 && rest_zero(8) => Lighting::Breathing {
-                color: [b[1], b[2], b[3]],
-                period_ms: u16::from_be_bytes([b[4], b[5]]),
-                brightness: level(b[7]),
-            },
-            0x03 if b[1..6].iter().all(|&x| x == 0) && rest_zero(9) => Lighting::Cycle {
-                period_ms: u16::from_be_bytes([b[6], b[7]]),
-                brightness: level(b[8]),
-            },
+            // Byte 6 is the waveform; only the plain one (0) and encodable speeds stay
+            // decoded, others stay Raw so editing another field can't break or fail save.
+            0x0A if b[6] == 0 && rest_zero(8) => {
+                let period_ms = u16::from_be_bytes([b[4], b[5]]);
+                if (1000..=20000).contains(&period_ms) {
+                    Lighting::Breathing {
+                        color: [b[1], b[2], b[3]],
+                        period_ms,
+                        brightness: level(b[7]),
+                    }
+                } else {
+                    Lighting::Raw { bytes: b }
+                }
+            }
+            0x03 if b[1..6].iter().all(|&x| x == 0) && rest_zero(9) => {
+                let period_ms = u16::from_be_bytes([b[6], b[7]]);
+                if (1000..=20000).contains(&period_ms) {
+                    Lighting::Cycle { period_ms, brightness: level(b[8]) }
+                } else {
+                    Lighting::Raw { bytes: b }
+                }
+            }
             _ => Lighting::Raw { bytes: b },
         }
     }
@@ -481,6 +492,8 @@ pub mod tests {
             Lighting::Cycle { period_ms: 10000, brightness: 100 },
             Lighting::Raw { bytes: [0x0B, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10] },
             Lighting::Raw { bytes: [0x0A, 1, 2, 3, 0x0F, 0xA0, 0x01, 50, 0, 0, 0] }, // non-zero waveform
+            Lighting::Raw { bytes: [0x0A, 1, 2, 3, 0x01, 0xF4, 0x00, 50, 0, 0, 0] }, // 500ms breathing (out of range)
+            Lighting::Raw { bytes: [0x03, 0, 0, 0, 0, 0, 0x75, 0x30, 50, 0, 0] }, // 30000ms cycle (out of range)
         ] {
             assert_eq!(Lighting::decode(l.encode().unwrap()), l);
         }

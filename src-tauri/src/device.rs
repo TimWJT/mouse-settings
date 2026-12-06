@@ -69,8 +69,9 @@ pub struct Mouse<T: Transport> {
 }
 
 /// Parses the sector-0 directory: 4-byte entries `[addr_hi, addr_lo, enabled, _]` up to `FF FF`.
+/// Excludes the trailing 2-byte CRC-CCITT.
 pub fn parse_directory(bytes: &[u8]) -> Vec<Slot> {
-    bytes
+    bytes[..bytes.len().saturating_sub(2)]
         .chunks_exact(4)
         .map(|e| (u16::from_be_bytes([e[0], e[1]]), e[2] != 0))
         .take_while(|&(addr, _)| addr != 0xFFFF)

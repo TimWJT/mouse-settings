@@ -63,10 +63,17 @@ impl Worker {
     {
         let (reply, answer) = tokio::sync::oneshot::channel();
         let job: Job = Box::new(move |session| {
-            let result = session.mouse().and_then(|m| {
-                m.hidpp.drain()?;
-                f(m)
-            });
+            let had_session = session.mouse.is_some();
+            let drained = session.mouse().and_then(|m| m.hidpp.drain());
+            // If a previously opened handle went stale (e.g. USB replug), reconnect once.
+            let ready = match drained {
+                Err(e) if had_session && e.drops_connection() => {
+                    session.disconnect();
+                    session.mouse().and_then(|m| m.hidpp.drain())
+                }
+                other => other,
+            };
+            let result = ready.and_then(|()| session.mouse().and_then(f));
             if matches!(&result, Err(e) if e.drops_connection()) {
                 session.disconnect();
             }

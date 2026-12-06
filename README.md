@@ -10,7 +10,7 @@ Unofficial: not made by, affiliated with or endorsed by Logitech. Source: https:
 
 1. **Edits start from what's on the mouse.** The app reads the profile, you change things, and on save it re-reads the profile and changes only the fields you touched. If the profile on the mouse changed since you loaded it, nothing is written and you're asked to Refresh. Anything it doesn't understand (macros, unknown lighting effects, reserved bytes) is kept byte for byte.
 2. **Checks before writing.** It refuses unless: the profile's checksum is valid, the mouse uses 256-byte memory sectors, the profile list's checksum is valid, and the profile slot is switched on in that list. It never writes the profile list (sector 0) or the factory profiles.
-3. **Backup first.** The old profile is saved to the app's data folder before every write. If the backup fails, nothing is written. Restore any backup from the sidebar.
+3. **Backup first.** The old profile is saved to the app's data folder before every write. If the backup fails, nothing is written. Restore any backup from the **Backups** button in the top bar.
 4. **Read-back.** After writing, it reads the profile back and compares every byte. If anything fails once writing has started, the error names the backup to restore.
 
 ## Running it

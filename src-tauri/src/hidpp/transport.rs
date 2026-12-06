@@ -45,6 +45,12 @@ pub fn open_g502() -> Result<Box<dyn Transport>, Error> {
                 && d.usage() == 0x0002
         })
         .ok_or_else(|| {
+            #[cfg(target_os = "linux")]
+            if api.device_list().any(|d| d.vendor_id() == LOGITECH_VID && d.product_id() == G502_HERO_PID) {
+                return Error::NotFound(format!(
+                    "Found the mouse but couldn't read its HID++ interface. {OPEN_HINT}"
+                ));
+            }
             Error::NotFound("Plug in the mouse with its USB cable, then press Refresh.".into())
         })?;
     let device = info

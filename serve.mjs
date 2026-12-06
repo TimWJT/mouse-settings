@@ -10,7 +10,12 @@ const PORT = Number(process.env.PORT || 4178);
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' };
 
 createServer(async (req, res) => {
-  let path = decodeURIComponent(new URL(req.url, 'http://x').pathname);
+  let path;
+  try {
+    path = decodeURIComponent(new URL(req.url, 'http://x').pathname);
+  } catch {
+    return res.writeHead(400).end('bad request');
+  }
   if (path === '/') path = '/index.html';
   const file = normalize(join(dist, path));
   if (!file.startsWith(dist + sep)) return res.writeHead(403).end();

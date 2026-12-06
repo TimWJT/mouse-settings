@@ -268,3 +268,61 @@ fn short_error_reports_are_decoded_without_timing_out() {
     let err = h.feature_index(0x8100).unwrap_err();
     assert_eq!(err, Error::Device { feature: 0x0000, function: 0, code: 0x08 });
 }
+
+#[test]
+fn parse_directory_excludes_trailing_crc_bytes() {
+    use crate::device::parse_directory;
+    // 256-byte directory with no 0xFFFF terminator: 63 full 4-byte entries (252 bytes),
+    // 2 padding bytes (252..254), and 2 CRC bytes (254..256) that must not form a 64th slot.
+    let mut dir = vec![0x00u8; 256];
+    for i in 0..63 {
+        let addr = (i as u16) + 1;
+        dir[i * 4..i * 4 + 2].copy_from_slice(&addr.to_be_bytes());
+        dir[i * 4 + 2] = 1;
+    }
+    dir[252..256].copy_from_slice(&[0x00, 0x99, 0xAB, 0xCD]);
+    let slots = parse_directory(&dir);
+    assert_eq!(slots.len(), 63);
+    assert_eq!(slots.last().unwrap().address, 63);
+}
+
+#[test]
+fn worker_reconnects_once_when_stale_handle_fails_during_drain() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use crate::worker::Worker;
+
+    static OPENS: AtomicUsize = AtomicUsize::new(0);
+    static FAIL_DRAIN_ON_FIRST: AtomicBool = AtomicBool::new(false);
+
+    struct StaleOnSecondJob {
+        first_handle: bool,
+        inner: MockMouse,
+    }
+    impl Transport for StaleOnSecondJob {
+        fn write(&mut self, r: &crate::hidpp::Report) -> Result<(), Error> {
+            self.inner.write(r)
+        }
+        fn read(&mut self, timeout_ms: i32) -> Result<Option<crate::hidpp::Report>, Error> {
+            if self.first_handle && timeout_ms == 0 && FAIL_DRAIN_ON_FIRST.load(Ordering::SeqCst) {
+                return Err(Error::Connection("stale handle".into()));
+            }
+            self.inner.read(timeout_ms)
+        }
+    }
+
+    fn open() -> Result<Box<dyn Transport>, Error> {
+        let n = OPENS.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(StaleOnSecondJob { first_handle: n == 0, inner: MockMouse::new() }))
+    }
+
+    let worker = Worker::spawn(open);
+    tauri::async_runtime::block_on(async {
+        assert_eq!(worker.run(|m| m.protocol_version()).await.unwrap(), "4.2");
+        assert_eq!(OPENS.load(Ordering::SeqCst), 1);
+
+        // Simulate USB replug: existing handle fails during drain(), worker reconnects transparently.
+        FAIL_DRAIN_ON_FIRST.store(true, Ordering::SeqCst);
+        assert_eq!(worker.run(|m| m.protocol_version()).await.unwrap(), "4.2");
+        assert_eq!(OPENS.load(Ordering::SeqCst), 2);
+    });
+}

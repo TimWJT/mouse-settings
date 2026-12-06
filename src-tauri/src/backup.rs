@@ -1,7 +1,8 @@
 //! Copies of a profile taken right before it is overwritten, so any save can be undone.
 //! Files live in the app's data folder as `profile-<address>-<unix seconds>.bin`.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -30,17 +31,22 @@ fn parse_name(name: &str) -> Option<(u16, u64)> {
 pub fn save(dir: &Path, address: u16, image: &ProfileImage) -> Result<String, Error> {
     fs::create_dir_all(dir).map_err(|e| Error::Refused(format!("couldn't create the backup folder ({e})")))?;
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    // Two saves in the same second get distinct names.
+    // Two saves in the same second get distinct names; create_new avoids TOCTOU races.
     let mut stamp = secs;
     let mut path: PathBuf;
-    loop {
+    let mut file = loop {
         path = dir.join(format!("profile-{address}-{stamp}.bin"));
-        if !path.exists() {
-            break;
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(f) => break f,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => stamp += 1,
+            Err(e) => return Err(Error::Refused(format!("couldn't save a backup first ({e})"))),
         }
-        stamp += 1;
+    };
+    if let Err(e) = file.write_all(image.bytes()) {
+        drop(file);
+        let _ = fs::remove_file(&path);
+        return Err(Error::Refused(format!("couldn't save a backup first ({e})")));
     }
-    fs::write(&path, image.bytes()).map_err(|e| Error::Refused(format!("couldn't save a backup first ({e})")))?;
     Ok(path.file_name().unwrap().to_string_lossy().into_owned())
 }
 
