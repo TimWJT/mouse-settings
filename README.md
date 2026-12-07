@@ -4,7 +4,15 @@ An offline settings app for gaming mice. It currently supports only the **Logite
 
 No account, no network access, no background service.
 
-Unofficial: not made by, affiliated with or endorsed by Logitech. Source: https://github.com/TimWJT/mouse-settings. Previously called G502 Hub.
+Unofficial: not made by, affiliated with or endorsed by Logitech. Source: https://github.com/TimWJT/mouse-settings.
+
+## Download
+
+### [⬇️ Download Mouse Settings for Windows](https://github.com/TimWJT/mouse-settings/releases/latest)
+
+**Recommended for most people.** On that page, click **Download Mouse Settings for Windows** at the top, then open the file it downloads.
+
+On a Mac or Linux? The same page lists every other file under **Other downloads**. Close Logitech G Hub before you open the app.
 
 ## How it keeps your mouse safe
 

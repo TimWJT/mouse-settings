@@ -1,6 +1,6 @@
 {
   "name": "mouse-settings",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Offline settings app for gaming mice. Currently supports the Logitech G502 HERO.",
   "private": true,
   "type": "module",
