@@ -19,7 +19,7 @@
 //!
 //! **Safety rule:** an edit starts from the exact bytes read from the mouse and only rewrites
 //! a field whose decoded value actually changed. Anything this app doesn't understand
-//! (macros, unknown effects, reserved bytes) is carried through byte for byte.
+//! (unknown bindings and effects, reserved bytes) is carried through byte for byte.
 
 use serde::{Deserialize, Serialize};
 
@@ -70,7 +70,10 @@ pub enum Binding {
     Special { action: u8 },
     /// The button does nothing.
     Disabled,
-    /// Bytes this app doesn't decode (macros and anything unknown), kept exactly.
+    /// Runs the onboard macro stored at byte `offset` of memory sector `sector`
+    /// (stored as `[0x00, sector, 0x00, offset]`; see `macros.rs`).
+    Macro { sector: u16, offset: u8 },
+    /// Bytes this app doesn't decode, kept exactly.
     Raw { bytes: [u8; 4] },
 }
 
@@ -89,6 +92,8 @@ impl Binding {
             [0x80, 0x03, hi, lo] => Binding::Media { usage: u16::from_be_bytes([hi, lo]) },
             [0x90, action, 0x00, 0x00] => Binding::Special { action },
             [0xFF, 0xFF, 0xFF, 0xFF] => Binding::Disabled,
+            // Sector 0 is the profile list, so no button can run a macro from it.
+            [0x00, sector, 0x00, offset] if sector != 0 => Binding::Macro { sector: sector as u16, offset },
             _ => Binding::Raw { bytes: b },
         }
     }
@@ -114,6 +119,13 @@ impl Binding {
             }
             Binding::Special { action } => [0x90, action, 0x00, 0x00],
             Binding::Disabled => [0xFF; 4],
+            Binding::Macro { sector, offset } => {
+                let page = u8::try_from(sector)
+                    .ok()
+                    .filter(|&p| p != 0)
+                    .ok_or_else(|| Error::Invalid(format!("Sector {sector} can't hold a macro")))?;
+                [0x00, page, 0x00, offset]
+            }
             Binding::Raw { bytes } => bytes,
         })
     }
@@ -477,6 +489,7 @@ pub mod tests {
             Binding::Media { usage: 0x00E9 },
             Binding::Special { action: 0x03 },
             Binding::Disabled,
+            Binding::Macro { sector: 6, offset: 0x30 },
             Binding::Raw { bytes: [0x00, 0x01, 0x02, 0x03] },
         ] {
             assert_eq!(Binding::decode(b.encode().unwrap()), b);
@@ -506,17 +519,23 @@ pub mod tests {
         assert_eq!(json, r#"{"kind":"breathing","color":[1,2,3],"periodMs":4000,"brightness":50}"#);
         let b: Binding = serde_json::from_str(r#"{"kind":"key","modifiers":4,"key":43}"#).unwrap();
         assert_eq!(b, Binding::Key { modifiers: 4, key: 43 });
+        let b: Binding = serde_json::from_str(r#"{"kind":"macro","sector":6,"offset":48}"#).unwrap();
+        assert_eq!(b, Binding::Macro { sector: 6, offset: 48 });
+        assert!(Binding::Macro { sector: 0x100, offset: 0 }.encode().is_err());
+        assert!(Binding::Macro { sector: 0, offset: 0 }.encode().is_err());
     }
 
     #[test]
     fn raw_bindings_and_lighting_survive_unrelated_edits() {
         let mut bytes = *sample().bytes();
-        bytes[BUTTONS_AT + 5 * 4..BUTTONS_AT + 6 * 4].copy_from_slice(&[0x00, 0x01, 0x00, 0x40]); // a macro
+        bytes[BUTTONS_AT + 5 * 4..BUTTONS_AT + 6 * 4].copy_from_slice(&[0x00, 0x01, 0x05, 0x40]); // unknown
+        bytes[BUTTONS_AT + 7 * 4..BUTTONS_AT + 8 * 4].copy_from_slice(&[0x00, 0x09, 0x00, 0x40]); // a macro
         let crc = crc16(&bytes[..CRC_AT]);
         bytes[CRC_AT..].copy_from_slice(&crc.to_be_bytes());
         let p = ProfileImage::from_bytes(&bytes).unwrap();
         let mut s = p.settings();
         assert!(matches!(s.buttons[5], Binding::Raw { .. }));
+        assert_eq!(s.buttons[7], Binding::Macro { sector: 9, offset: 0x40 });
         s.report_rate_hz = Some(1000);
         let edited = p.with_settings(&s).unwrap();
         assert_eq!(edited.diff(&p), vec![0, 254, 255]);

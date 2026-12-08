@@ -10,6 +10,7 @@ mod backup;
 mod device;
 mod error;
 mod hidpp;
+mod macros;
 #[cfg(test)]
 mod mock;
 mod profile;
@@ -24,6 +25,7 @@ use tauri::{Manager, State};
 
 use device::{MouseInfo, WriteReport};
 use error::Error;
+use macros::Macro;
 use profile::Settings;
 use worker::Worker;
 
@@ -97,7 +99,50 @@ async fn restore_backup(app: State<'_, App>, file: String) -> Result<WriteReport
         .await?)
 }
 
-fn open_mouse() -> Result<Box<dyn hidpp::Transport>, Error> {
+/// Macros this app saved on the mouse. Each `id` is a sector; bind a button to one with
+/// `{ kind: "macro", sector: id, offset }`.
+#[tauri::command]
+async fn list_macros(app: State<'_, App>) -> Result<Vec<Macro>, String> {
+    Ok(app.worker.run(|m| m.list_macros()).await?)
+}
+
+/// Saves `macroDef` (`id: null` for a new one) and returns it as stored, with its `id`.
+#[tauri::command]
+async fn save_macro(app: State<'_, App>, macro_def: Macro) -> Result<Macro, String> {
+    let dir = app.backups.clone();
+    Ok(app
+        .worker
+        .run(move |m| m.save_macro(&macro_def, |sector, old| backup::save_macro_sector(&dir, sector, old)))
+        .await?)
+}
+
+/// Erases the macro `id`. Refused while a button still runs it.
+#[tauri::command]
+async fn delete_macro(app: State<'_, App>, id: u16) -> Result<(), String> {
+    let dir = app.backups.clone();
+    Ok(app
+        .worker
+        .run(move |m| m.delete_macro(id, |sector, old| backup::save_macro_sector(&dir, sector, old)))
+        .await?)
+}
+
+#[tauri::command]
+fn list_macro_backups(app: State<'_, App>) -> Vec<backup::MacroBackupEntry> {
+    backup::list_macros(&app.backups)
+}
+
+/// Puts a macro backup back into its sector (the sector's current bytes are backed up first).
+#[tauri::command]
+async fn restore_macro_backup(app: State<'_, App>, file: String) -> Result<(), String> {
+    let dir = app.backups.clone();
+    let (sector, bytes) = backup::load_macro(&dir, &file)?;
+    Ok(app
+        .worker
+        .run(move |m| m.restore_macro(sector, &bytes, |s, old| backup::save_macro_sector(&dir, s, old)))
+        .await?)
+}
+
+fn open_mouse()-> Result<Box<dyn hidpp::Transport>, Error> {
     hidpp::transport::open_g502()
 }
 
@@ -116,6 +161,11 @@ fn main() {
             set_current_profile,
             list_backups,
             restore_backup,
+            list_macros,
+            save_macro,
+            delete_macro,
+            list_macro_backups,
+            restore_macro_backup,
         ])
         .run(tauri::generate_context!())
         .expect("failed to start Mouse Settings");

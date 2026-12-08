@@ -1,965 +1,2592 @@
-// Mouse Settings — G HUB-inspired 3-zone hardware studio UI.
-// All device logic lives in Rust; this file renders the workspace and collects edits.
-
 import { api, isPreview } from './api.js';
 import {
-  SPECIALS, MOUSE_BUTTONS, MEDIA, KEY_USAGE, MOD, RATES, DPI,
-  slotName, bindingLabel, lightingLabel, rgbToHex, hexToRgb, equal, clone, snapDpi, summarizeChanges, modifierNames, USAGE_NAME,
+  MOD, KEY_USAGE, USAGE_NAME, RATES, DPI, MACRO_OFFSET,
+  bindingLabel, macroBinding, macroProblems,
+  rgbToHex, hexToRgb, snapDpi, clone, equal,
 } from './model.js';
 
-const $ = id => document.getElementById(id);
-
-const state = {
-  info: null,
-  address: null,
-  original: null,
-  edited: null,
-  raw: [],
-  readOnly: false,
-  tab: 'dpi',          // 'dpi' | 'buttons' | 'lighting' | 'raw'
-  layer: 'buttons',    // 'buttons' | 'gshiftButtons'
-  selectedStage: 0,
-  selectedButton: 0,
-  selectedZone: 0,
-  actionCat: 'all',
-  actionQuery: '',
-  busy: false,
-};
-
-const profileName = addr => (addr >= 0x100 ? `Factory ${addr - 0x100}` : `Profile ${addr}`);
-const buttonCount = () => Math.min(state.info?.description?.buttonCount || 11, 16);
-const dirty = () => state.edited && !equal(state.original, state.edited);
-
-const TRASH = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6"/></svg>';
-const UNDO = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>';
-const CYCLE_SVG = '<svg viewBox="0 0 28 28" aria-hidden="true"><path d="M14 0A14 14 0 0 1 28 14H14Z" fill="#ef4444"/><path d="M28 14A14 14 0 0 1 14 28V14Z" fill="#22c55e"/><path d="M14 28A14 14 0 0 1 0 14H14Z" fill="#3b82f6"/><path d="M0 14A14 14 0 0 1 14 0V14Z" fill="#eab308"/></svg>';
-
-const QUICK_COLORS = [
-  ['Logitech Cyan', '#00B8FC'],
-  ['Pure White', '#FFFFFF'],
-  ['Crimson', '#EF4444'],
-  ['Signal Orange', '#FF5C00'],
-  ['Amber', '#F59E0B'],
-  ['Emerald', '#22C55E'],
-  ['Electric Blue', '#3B82F6'],
-  ['Violet', '#A855F7'],
+const ACCENTS = [
+  { id: 'cobalt',    name: 'Blue',   c: '#5b9bf8', fg: '#0b1220', soft: 'rgba(91,155,248,0.16)', ring: 'rgba(91,155,248,0.55)' },
+  { id: 'vermilion', name: 'Orange', c: '#ee6c45', fg: '#ffffff', soft: 'rgba(238,108,69,0.16)', ring: 'rgba(238,108,69,0.55)' },
+  { id: 'amber',     name: 'Amber',  c: '#e8aa42', fg: '#181207', soft: 'rgba(232,170,66,0.16)', ring: 'rgba(232,170,66,0.55)' },
+  { id: 'mint',      name: 'Green',  c: '#45cf94', fg: '#091811', soft: 'rgba(69,207,148,0.16)', ring: 'rgba(69,207,148,0.55)' },
+  { id: 'violet',    name: 'Purple', c: '#a78bfa', fg: '#120e21', soft: 'rgba(167,139,250,0.16)', ring: 'rgba(167,139,250,0.55)' },
+  { id: 'rose',      name: 'Pink',   c: '#f06d8e', fg: '#1c0b10', soft: 'rgba(240,109,142,0.16)', ring: 'rgba(240,109,142,0.55)' },
 ];
 
-// ---------- G502 HERO Top-Down Technical SVG ----------
+const LIGHT_SWATCHES = ['#5B9BF8', '#FFFFFF', '#EF4444', '#EE6C45', '#E8AA42', '#45CF94', '#A78BFA', '#F06D8E'];
+const MACRO_COLORS = [null, '#5b9bf8', '#ef4444', '#e8aa42', '#45cf94', '#a78bfa'];
 
-function g502Svg({ highlightSlot = -1, dpiLit = 0, lighting = null } = {}) {
-  const z0 = lighting?.[0];
-  const z1 = lighting?.[1];
+const SLOT_META = [
+  { slot: 'Left Button',  short: 'LMB',    side: 'top',  def: { kind: 'mouse', button: 1 } },
+  { slot: 'Right Button', short: 'RMB',    side: 'top',  def: { kind: 'mouse', button: 2 } },
+  { slot: 'Wheel Click',  short: 'MMB',    side: 'top',  def: { kind: 'mouse', button: 3 } },
+  { slot: 'G4 (Back)',    short: 'G4',     side: 'side', def: { kind: 'mouse', button: 4 } },
+  { slot: 'G5 (Forward)', short: 'G5',     side: 'side', def: { kind: 'mouse', button: 5 } },
+  { slot: 'G8',           short: 'G8',     side: 'top',  def: { kind: 'special', action: 0x03 } },
+  { slot: 'G7',           short: 'G7',     side: 'top',  def: { kind: 'special', action: 0x04 } },
+  { slot: 'Sniper',       short: 'Sniper', side: 'side', def: { kind: 'special', action: 0x07 } },
+  { slot: 'G9',           short: 'G9',     side: 'top',  def: { kind: 'special', action: 0x0a } },
+  { slot: 'Scroll Right', short: 'Tilt R', side: 'top',  def: { kind: 'special', action: 0x02 } },
+  { slot: 'Scroll Left',  short: 'Tilt L', side: 'top',  def: { kind: 'special', action: 0x01 } },
+];
 
-  const zoneAttrs = (z, idx) => {
-    if (!z) return `fill="var(--mouse-detail)"`;
-    if (z.kind === 'off') return `fill="#232730" data-zone="${idx}" class="rgb-zone"`;
-    if (z.kind === 'fixed') return `fill="${rgbToHex(z.color)}" data-zone="${idx}" class="rgb-zone"`;
-    if (z.kind === 'breathing') return `fill="${rgbToHex(z.color)}" data-zone="${idx}" class="rgb-zone breathing"`;
-    if (z.kind === 'cycle') return `fill="#00b8fc" data-zone="${idx}" class="rgb-zone cycling"`;
-    return `fill="var(--accent)" data-zone="${idx}" class="rgb-zone"`;
-  };
+const SYSTEM_PRESETS = [
+  { tag: 'M1',      label: 'Mouse 1 (Left)',        binding: { kind: 'mouse', button: 1 } },
+  { tag: 'M2',      label: 'Mouse 2 (Right)',       binding: { kind: 'mouse', button: 2 } },
+  { tag: 'M3',      label: 'Mouse 3 (Middle)',      binding: { kind: 'mouse', button: 3 } },
+  { tag: 'M4',      label: 'Mouse 4 (Back)',        binding: { kind: 'mouse', button: 4 } },
+  { tag: 'M5',      label: 'Mouse 5 (Forward)',     binding: { kind: 'mouse', button: 5 } },
+  { tag: 'DPI',     label: 'DPI Up',                binding: { kind: 'special', action: 0x03 } },
+  { tag: 'DPI',     label: 'DPI Down',              binding: { kind: 'special', action: 0x04 } },
+  { tag: 'DPI',     label: 'Cycle DPI',             binding: { kind: 'special', action: 0x05 } },
+  { tag: 'DPI',     label: 'DPI Shift (Hold)',      binding: { kind: 'special', action: 0x07 } },
+  { tag: 'DPI',     label: 'Default DPI',           binding: { kind: 'special', action: 0x06 } },
+  { tag: 'Scroll',  label: 'Scroll Left',           binding: { kind: 'special', action: 0x01 } },
+  { tag: 'Scroll',  label: 'Scroll Right',          binding: { kind: 'special', action: 0x02 } },
+  { tag: 'Profile', label: 'Onboard Profile Cycle', binding: { kind: 'special', action: 0x0a } },
+  { tag: 'Media',   label: 'Play / Pause',          binding: { kind: 'media', usage: 0xcd } },
+  { tag: 'Media',   label: 'Next Track',            binding: { kind: 'media', usage: 0xb5 } },
+  { tag: 'Media',   label: 'Previous Track',        binding: { kind: 'media', usage: 0xb6 } },
+  { tag: 'Media',   label: 'Volume Up',             binding: { kind: 'media', usage: 0xe9 } },
+  { tag: 'Media',   label: 'Volume Down',           binding: { kind: 'media', usage: 0xea } },
+  { tag: 'Media',   label: 'Mute',                  binding: { kind: 'media', usage: 0xe2 } },
+  { tag: 'Off',     label: 'Disabled',              binding: { kind: 'disabled' } },
+];
 
-  const hi = slot => (highlightSlot === slot ? 'fill="var(--accent-soft)" stroke="var(--accent)"' : 'fill="var(--mouse-shell)" stroke="var(--mouse-stroke)"');
-  const dpiBar = n => {
-    if (lighting) return zoneAttrs(z1, 1);
-    const on = n <= dpiLit;
-    return on ? 'fill="var(--accent)"' : 'fill="var(--mouse-detail)"';
-  };
+const KEY_GROUPS = [
+  { name: 'Letters', keys: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('').map(c => ({ label: c, usage: KEY_USAGE[`Key${c}`] })) },
+  {
+    name: 'Numbers & Symbols',
+    keys: [
+      ...['0','1','2','3','4','5','6','7','8','9'].map(d => ({ label: d, usage: KEY_USAGE[`Digit${d}`] })),
+      { label: '`', usage: KEY_USAGE.Backquote }, { label: '-', usage: KEY_USAGE.Minus },
+      { label: '=', usage: KEY_USAGE.Equal }, { label: '[', usage: KEY_USAGE.BracketLeft },
+      { label: ']', usage: KEY_USAGE.BracketRight }, { label: '\\', usage: KEY_USAGE.Backslash },
+      { label: ';', usage: KEY_USAGE.Semicolon }, { label: "'", usage: KEY_USAGE.Quote },
+      { label: ',', usage: KEY_USAGE.Comma }, { label: '.', usage: KEY_USAGE.Period },
+      { label: '/', usage: KEY_USAGE.Slash },
+    ],
+  },
+  { name: 'Function (F1–F24)', keys: Array.from({ length: 24 }, (_, i) => ({ label: `F${i + 1}`, usage: KEY_USAGE[`F${i + 1}`] })) },
+  {
+    name: 'Navigation & Editing',
+    keys: [
+      { label: 'Esc', usage: KEY_USAGE.Escape }, { label: 'Tab', usage: KEY_USAGE.Tab },
+      { label: 'Caps', usage: KEY_USAGE.CapsLock }, { label: 'Space', usage: KEY_USAGE.Space },
+      { label: 'Enter', usage: KEY_USAGE.Enter }, { label: 'Bksp', usage: KEY_USAGE.Backspace },
+      { label: 'Ins', usage: KEY_USAGE.Insert }, { label: 'Del', usage: KEY_USAGE.Delete },
+      { label: 'Home', usage: KEY_USAGE.Home }, { label: 'End', usage: KEY_USAGE.End },
+      { label: 'PgUp', usage: KEY_USAGE.PageUp }, { label: 'PgDn', usage: KEY_USAGE.PageDown },
+      { label: 'Up', usage: KEY_USAGE.ArrowUp }, { label: 'Down', usage: KEY_USAGE.ArrowDown },
+      { label: 'Left', usage: KEY_USAGE.ArrowLeft }, { label: 'Right', usage: KEY_USAGE.ArrowRight },
+    ],
+  },
+  {
+    name: 'System',
+    keys: [
+      { label: 'PrtSc', usage: KEY_USAGE.PrintScreen }, { label: 'ScrLk', usage: KEY_USAGE.ScrollLock },
+      { label: 'Pause', usage: KEY_USAGE.Pause }, { label: 'Menu', usage: KEY_USAGE.ContextMenu },
+    ],
+  },
+  {
+    name: 'Numpad',
+    keys: [
+      { label: 'NumLk', usage: KEY_USAGE.NumLock }, { label: 'Num /', usage: KEY_USAGE.NumpadDivide },
+      { label: 'Num *', usage: KEY_USAGE.NumpadMultiply }, { label: 'Num -', usage: KEY_USAGE.NumpadSubtract },
+      { label: 'Num +', usage: KEY_USAGE.NumpadAdd }, { label: 'Num Ent', usage: KEY_USAGE.NumpadEnter },
+      { label: 'Num .', usage: KEY_USAGE.NumpadDecimal },
+      ...Array.from({ length: 10 }, (_, i) => ({ label: `Num ${i}`, usage: KEY_USAGE[`Numpad${i}`] })),
+    ],
+  },
+];
+
+const MACRO_TYPES = [
+  { id: 'once',   label: 'No Repeat',     icon: '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg>' },
+  { id: 'hold',   label: 'While Holding', icon: '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7"/><path d="M21 3v6h-6"/></svg>' },
+  { id: 'toggle', label: 'Toggle',        icon: '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="7" width="18" height="10" rx="5"/><circle cx="16" cy="12" r="3" fill="currentColor"/></svg>' },
+];
+
+const ICONS = {
+  dpi: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/><circle cx="12" cy="12" r="2"/></svg>',
+  buttons: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="6" y="2" width="12" height="20" rx="6"/><path d="M12 2v8M6 10h12"/></svg>',
+  lighting: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>',
+  settings: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>',
+  trash: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>',
+};
+
+function loadMacroMeta() {
+  try { return JSON.parse(localStorage.getItem('ms_macro_meta') || '{}'); } catch { return {}; }
+}
+function saveMacroMeta(meta) {
+  try { localStorage.setItem('ms_macro_meta', JSON.stringify(meta)); } catch {}
+}
+
+const state = {
+  connected: false,
+  loading: true,
+  errorText: '',
+  info: null,
+  address: 1,
+  writableSlots: [1, 2],
+  base: null,
+  settings: null,
+  raw: [],
+  macros: [],
+  macroMeta: loadMacroMeta(),
+  backups: [],
+  macroBackups: [],
+  accent: localStorage.getItem('ms_accent') || 'cobalt',
+  customAccentHex: localStorage.getItem('ms_accent_hex') || '#5B9BF8',
+  soundOn: localStorage.getItem('ms_sound') !== '0',
+  tab: 'buttons',
+  selectedStage: 0,
+  selectedSlot: null,
+  hoverSlot: null,
+  btnTab: 'keys',
+  btnSearch: '',
+  keyMods: { Ctrl: false, Shift: false, Alt: false, Win: false },
+  keyPickUsage: null,
+  listeningKey: false,
+  heldMods: [],
+  selectedZone: 0,
+  showRaw: false,
+  saveState: 'saved', // 'saved' | 'saving' | 'error'
+  toast: '',
+  toastErr: false,
+  toastUndo: null,
+  undo: { bind: null, reset: null, disable: null, dpiRemove: null, syncZones: null },
+  history: [],
+  future: [],
+  initialSettings: null,
+  dragPayload: null,
+  dropSlot: null,
+  macroStudio: null,
+  ctxMenu: null,
+  copiedBind: null,
+  copiedSteps: null,
+  showShortcuts: false,
+  copyFrom: 1,
+  copyTo: 2,
+};
+
+/* ---- Web Audio API Soft Tactile Sound Effects ---- */
+let audioCtx = null;
+let lastHoverSfx = 0;
+let lastTickSfx = 0;
+function getAudio() {
+  if (!state.soundOn) return null;
+  if (!audioCtx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    audioCtx = new AC();
+  }
+  if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+  return audioCtx;
+}
+function playTone(f1, f2, dur, vol, delay = 0) {
+  const ctx = getAudio();
+  if (!ctx || ctx.state !== 'running') return;
+  const t0 = ctx.currentTime + delay;
+  const osc = ctx.createOscillator();
+  const gain = ctx.createGain();
+  osc.type = 'sine';
+  osc.frequency.setValueAtTime(f1, t0);
+  if (f2 !== f1) osc.frequency.exponentialRampToValueAtTime(Math.max(40, f2), t0 + dur);
+  gain.gain.setValueAtTime(0.0001, t0);
+  gain.gain.linearRampToValueAtTime(vol, t0 + 0.004);
+  gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  osc.connect(gain);
+  gain.connect(ctx.destination);
+  osc.start(t0);
+  osc.stop(t0 + dur + 0.01);
+}
+const SFX = {
+  hover() {
+    const now = performance.now();
+    if (now - lastHoverSfx < 65) return;
+    lastHoverSfx = now;
+    playTone(300, 235, 0.024, 0.014);
+  },
+  click() { playTone(280, 155, 0.028, 0.036); },
+  tab() { playTone(260, 325, 0.036, 0.028); },
+  bind() { playTone(340, 250, 0.045, 0.036); },
+  undo() { playTone(330, 270, 0.036, 0.028, 0); playTone(250, 210, 0.048, 0.026, 0.03); },
+  del() { playTone(170, 105, 0.055, 0.04); },
+  tick() {
+    const now = performance.now();
+    if (now - lastTickSfx < 38) return;
+    lastTickSfx = now;
+    playTone(410, 310, 0.015, 0.016);
+  },
+  rec(on) { on ? playTone(340, 420, 0.055, 0.034) : playTone(380, 280, 0.055, 0.032); },
+};
+
+/* ---- Toast & Serialized Debounced Auto-Save ---- */
+let toastTimer, autoSaveTimer;
+let saveInFlight = false;
+let saveQueued = false;
+
+function showToast(msg, { err = false, undoFn = null } = {}) {
+  state.toast = msg;
+  state.toastErr = err;
+  state.toastUndo = undoFn;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    state.toast = '';
+    state.toastErr = false;
+    state.toastUndo = null;
+    render();
+  }, err ? 4500 : undoFn ? 5000 : 1900);
+  render();
+}
+
+function scheduleAutoSave(toastMsg, undoFn = null) {
+  if (toastMsg) showToast(toastMsg, { undoFn });
+  if (!state.settings || !state.base) { render(); return; }
+  state.saveState = 'saving';
+  render();
+  clearTimeout(autoSaveTimer);
+  autoSaveTimer = setTimeout(() => flushAutoSave(), 450);
+}
+
+async function flushAutoSave() {
+  if (!state.settings || !state.base) return;
+  if (equal(state.settings, state.base)) {
+    state.saveState = 'saved';
+    render();
+    return;
+  }
+  if (saveInFlight) {
+    saveQueued = true;
+    return;
+  }
+  saveInFlight = true;
+  const addr = state.address;
+  const baseSnap = clone(state.base);
+  const nextSnap = clone(state.settings);
+  try {
+    await api.saveProfile(addr, baseSnap, nextSnap);
+    state.base = nextSnap;
+    state.saveState = 'saved';
+    state.backups = await api.listBackups().catch(() => state.backups);
+  } catch (err) {
+    state.saveState = 'error';
+    showToast(err?.message || String(err), { err: true });
+  } finally {
+    saveInFlight = false;
+    render();
+    if (saveQueued) {
+      saveQueued = false;
+      flushAutoSave();
+    }
+  }
+}
+
+/* ---- History Stack (Ctrl+Z / Ctrl+Y / Revert All) ---- */
+function pushHistory() {
+  if (!state.settings) return;
+  const snap = JSON.stringify(state.settings);
+  if (state.history[state.history.length - 1] !== snap) {
+    state.history.push(snap);
+    if (state.history.length > 40) state.history.shift();
+    state.future = [];
+  }
+}
+function performUndo() {
+  if (!state.history.length || !state.settings) return;
+  SFX.undo();
+  state.future.push(JSON.stringify(state.settings));
+  state.settings = JSON.parse(state.history.pop());
+  state.selectedStage = Math.min(state.selectedStage, state.settings.dpiStages.length - 1);
+  scheduleAutoSave('Undone');
+}
+function performRedo() {
+  if (!state.future.length || !state.settings) return;
+  SFX.bind();
+  state.history.push(JSON.stringify(state.settings));
+  state.settings = JSON.parse(state.future.pop());
+  state.selectedStage = Math.min(state.selectedStage, state.settings.dpiStages.length - 1);
+  scheduleAutoSave('Redone');
+}
+function performRevert() {
+  if (!state.settings || !state.initialSettings) return;
+  if (equal(state.settings, state.initialSettings)) return;
+  SFX.undo();
+  pushHistory();
+  state.settings = clone(state.initialSettings);
+  state.selectedStage = Math.min(state.selectedStage, state.settings.dpiStages.length - 1);
+  scheduleAutoSave('Reverted all changes', () => performUndo());
+}
+
+/* ---- Hardware Loading ---- */
+async function loadProfile(address) {
+  const res = await api.readProfile(address);
+  state.address = res.address;
+  state.base = clone(res.settings);
+  state.settings = clone(res.settings);
+  state.initialSettings = clone(res.settings);
+  state.raw = res.raw || [];
+  state.selectedStage = Math.min(state.settings.defaultStage ?? 0, state.settings.dpiStages.length - 1);
+  state.history = [];
+  state.future = [];
+  state.undo = { bind: null, reset: null, disable: null, dpiRemove: null, syncZones: null };
+  state.saveState = 'saved';
+}
+
+async function loadMouse() {
+  state.loading = true;
+  state.errorText = '';
+  render();
+  try {
+    const info = await api.mouseInfo();
+    state.info = info;
+    state.connected = true;
+    const writable = (info.slots || []).filter(s => s.writable && s.enabled).map(s => s.address);
+    state.writableSlots = writable.length ? writable : [1];
+    const startAddr = writable.includes(info.currentProfile) ? info.currentProfile : state.writableSlots[0];
+    state.copyFrom = state.writableSlots[0];
+    state.copyTo = state.writableSlots[1] ?? state.writableSlots[0];
+    const [macros, backups, macroBackups] = await Promise.all([
+      api.listMacros().catch(() => []),
+      api.listBackups().catch(() => []),
+      api.listMacroBackups().catch(() => []),
+    ]);
+    state.macros = macros;
+    state.backups = backups;
+    state.macroBackups = macroBackups;
+    await loadProfile(startAddr);
+  } catch (err) {
+    state.connected = false;
+    state.errorText = err?.message || String(err);
+  } finally {
+    state.loading = false;
+    render();
+  }
+}
+
+/* ---- Helpers ---- */
+const LOG_MIN = Math.log(DPI.min), LOG_MAX = Math.log(DPI.max);
+const dpiPct = v => ((Math.log(Math.max(DPI.min, Math.min(DPI.max, v))) - LOG_MIN) / (LOG_MAX - LOG_MIN)) * 100;
+const esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+function profileLabel(idx, total) {
+  if (total <= 2) return `Profile ${idx}`;
+  if (total <= 4) return `P${idx}`;
+  return String(idx);
+}
+function formatRelativeWhen(sec) {
+  if (!sec) return '';
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - sec);
+  if (diff < 60) return 'Just now';
+  if (diff < 3600) return `${Math.floor(diff / 60)} min ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+  return new Date(sec * 1000).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+}
+const X_ICON = '<svg width="11" height="11" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2.5 2.5 9.5 9.5M9.5 2.5 2.5 9.5"/></svg>';
+function formatRawHex(bytes) {
+  if (!bytes || !bytes.length) return 'No raw sector bytes available in preview mode.';
+  const lines = [];
+  for (let row = 0; row < bytes.length; row += 16) {
+    const off = row.toString(16).toUpperCase().padStart(2, '0');
+    const chunk = bytes.slice(row, row + 16).map(b => b.toString(16).toUpperCase().padStart(2, '0')).join(' ');
+    lines.push(`${off}  ${chunk}`);
+  }
+  return lines.join('\n');
+}
+function currentModBits() {
+  return (state.keyMods.Ctrl ? MOD.ctrl : 0)
+    | (state.keyMods.Shift ? MOD.shift : 0)
+    | (state.keyMods.Alt ? MOD.alt : 0)
+    | (state.keyMods.Win ? MOD.win : 0);
+}
+function currentKeyBinding() {
+  if (state.keyPickUsage == null) return null;
+  return { kind: 'key', modifiers: currentModBits(), key: state.keyPickUsage };
+}
+function currentKeyParts() {
+  const mods = Object.entries(state.keyMods).filter(([, v]) => v).map(([k]) => k);
+  return state.keyPickUsage != null ? [...mods, USAGE_NAME[state.keyPickUsage] ?? `Key ${state.keyPickUsage}`] : mods;
+}
+function macroMetaFor(id) {
+  return state.macroMeta[id] || { color: null, useStdDelay: false, stdDelayMs: 50, showDownUp: true };
+}
+function setMacroMetaFor(id, patch) {
+  state.macroMeta[id] = { ...macroMetaFor(id), ...patch };
+  saveMacroMeta(state.macroMeta);
+}
+function assignBinding(slotIdx, binding, skipHistory = false) {
+  if (slotIdx === null || slotIdx === undefined || !state.settings) return;
+  if (equal(state.settings.buttons[slotIdx], binding)) return;
+  if (!skipHistory) pushHistory();
+  state.settings.buttons[slotIdx] = clone(binding);
+  state.selectedSlot = slotIdx;
+  if (binding.kind === 'disabled') SFX.del();
+  else SFX.bind();
+  scheduleAutoSave(`${SLOT_META[slotIdx].short} · ${bindingLabel(binding, state.macros)}`);
+}
+
+function appendBindingToMacro(binding) {
+  if (!state.macroStudio || state.macroStudio.phase !== 'edit') return;
+  const m = state.macroStudio.draft;
+  if (!m || !binding) return;
+  const meta = state.macroStudio.meta;
+  const d = meta.stdDelayMs || 50;
+  if (m.steps.length > 0) m.steps.push({ kind: 'delay', ms: d });
+  const addedStart = m.steps.length;
+  if (binding.kind === 'mouse') {
+    m.steps.push({ kind: 'mouseDown', button: binding.button }, { kind: 'delay', ms: 35 }, { kind: 'mouseUp', button: binding.button });
+  } else if (binding.kind === 'key') {
+    m.steps.push(
+      { kind: 'keyDown', modifiers: binding.modifiers || 0, code: binding.key },
+      { kind: 'delay', ms: 35 },
+      { kind: 'keyUp', modifiers: binding.modifiers || 0, code: binding.key },
+    );
+  } else {
+    showToast('Onboard macros only support keyboard keys, mouse clicks (M1–M5), and delays.', { err: true });
+    return;
+  }
+  state.macroStudio.selectedSteps = [];
+  for (let i = addedStart; i < m.steps.length; i++) state.macroStudio.selectedSteps.push(i);
+  state.macroStudio.lastSelectedStep = m.steps.length - 1;
+  SFX.bind();
+  render();
+}
+
+function resolveAccent() {
+  if (state.accent === 'custom' && /^#[0-9a-fA-F]{6}$/.test(state.customAccentHex)) {
+    const hex = state.customAccentHex;
+    const r = parseInt(hex.slice(1, 3), 16);
+    const g = parseInt(hex.slice(3, 5), 16);
+    const b = parseInt(hex.slice(5, 7), 16);
+    const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+    return { c: hex, fg: lum > 0.54 ? '#0b1220' : '#ffffff', soft: `rgba(${r},${g},${b},0.16)`, ring: `rgba(${r},${g},${b},0.55)` };
+  }
+  return ACCENTS.find(x => x.id === state.accent) || ACCENTS[0];
+}
+
+/* ---- Renderers ---- */
+function renderLeftLibrary() {
+  const s = state;
+  const inMacroEdit = Boolean(s.macroStudio && s.macroStudio.phase === 'edit');
+  const curBinding = s.selectedSlot !== null && s.settings ? s.settings.buttons[s.selectedSlot] : null;
+  const q = s.btnSearch.trim().toLowerCase();
+  let body = '';
+
+  if (s.btnTab === 'keys') {
+    const kb = currentKeyBinding();
+    const parts = currentKeyParts();
+    const canUndoBind = Boolean(!inMacroEdit && s.undo.bind && s.undo.bind.slot === s.selectedSlot && kb && equal(s.undo.bind.newBinding, kb) && curBinding && equal(curBinding, kb));
+
+    let visualKeysHtml = '';
+    if (s.listeningKey) {
+      visualKeysHtml = s.heldMods.length
+        ? s.heldMods.map(m => `<span class="live-cap held mono">${m}</span>`).join('<span class="live-plus">+</span>') + '<span class="live-plus">+</span><span class="mono" style="font-size:11.5px; color:var(--a);">…</span>'
+        : `<span class="mono" style="font-size:12.5px; font-weight:600; color:var(--a);">Press any key…</span>`;
+    } else if (parts.length) {
+      visualKeysHtml = parts.map(p => `<span class="live-cap mono">${esc(p)}</span>`).join('<span class="live-plus">+</span>');
+    } else {
+      visualKeysHtml = `<span class="mono" style="font-size:12.5px; color:var(--t3);">Click &amp; press key…</span>`;
+    }
+
+    const groupsHtml = KEY_GROUPS.map(g => {
+      const matches = g.keys.filter(k => k.usage && (!q || k.label.toLowerCase().includes(q) || g.name.toLowerCase().includes(q)));
+      if (!matches.length) return '';
+      return `
+        <div class="key-group-title">${g.name}</div>
+        <div class="key-grid">
+          ${matches.map(k => {
+            const b = { kind: 'key', modifiers: currentModBits(), key: k.usage };
+            return `<div class="key-tile mono ${s.keyPickUsage === k.usage ? 'active' : ''}" draggable="true" data-drag-binding='${JSON.stringify(b)}' data-pick-usage="${k.usage}" title="Drag or click: ${esc(bindingLabel(b))}">${esc(k.label)}</div>`;
+          }).join('')}
+        </div>`;
+    }).join('');
+
+    body = `
+      <input id="btn-search" class="search-box" type="search" value="${esc(s.btnSearch)}" placeholder="Search all keys (F1–F24, Numpad…)" />
+      <div class="capture-chip">
+        <div class="capture-box ${s.listeningKey ? 'listening' : ''}" data-listen-key draggable="${kb ? 'true' : 'false'}" ${kb ? `data-drag-binding='${JSON.stringify(kb)}'` : ''}>
+          <div class="live-keys-row">${visualKeysHtml}</div>
+          ${inMacroEdit
+            ? `<button class="mini-btn accent" data-macro-add-key ${!kb ? 'disabled' : ''} style="padding:4px 9px; flex-shrink:0;">+ Add</button>`
+            : canUndoBind
+              ? `<button class="mini-btn undo" data-undo="bind" style="padding:4px 9px; flex-shrink:0;">↶ Undo</button>`
+              : `<button class="mini-btn accent" data-bind-key ${s.selectedSlot === null || !kb ? 'disabled' : ''} style="padding:4px 9px; flex-shrink:0;">Bind</button>`}
+        </div>
+        <div class="mod-row">
+          ${['Ctrl','Shift','Alt','Win'].map(m => `
+            <button class="mod-btn ${s.keyMods[m] || (s.listeningKey && s.heldMods.includes(m)) ? 'active' : ''}" data-mod="${m}">${m}</button>
+          `).join('')}
+        </div>
+      </div>
+      <div class="lib-list">
+        ${groupsHtml || `<div style="color:var(--t3); font-size:12px; padding:12px 4px;">No matching keys</div>`}
+      </div>`;
+  } else if (s.btnTab === 'system') {
+    const items = SYSTEM_PRESETS.filter(c => !q || c.label.toLowerCase().includes(q) || c.tag.toLowerCase().includes(q));
+    body = `
+      <input id="btn-search" class="search-box" type="search" value="${esc(s.btnSearch)}" placeholder="Search mouse &amp; system…" />
+      <div class="lib-list">
+        ${items.map(c => {
+          const isAsgn = curBinding && equal(curBinding, c.binding);
+          const canAddMacro = inMacroEdit && c.binding.kind === 'mouse';
+          return `
+            <div class="drag-item ${isAsgn ? 'assigned' : ''}" draggable="true" data-drag-binding='${JSON.stringify(c.binding)}'>
+              <div class="item-left"><span class="item-label">${esc(c.label)}</span></div>
+              <span class="mono item-meta ${canAddMacro || (!inMacroEdit && s.selectedSlot !== null) ? 'row-meta-hide' : ''}">${esc(c.tag)}</span>
+              ${canAddMacro
+                ? `<button class="row-bind-btn" data-macro-add-binding='${JSON.stringify(c.binding)}'>+ Add</button>`
+                : !inMacroEdit && s.selectedSlot !== null
+                  ? `<button class="row-bind-btn" data-row-bind='${JSON.stringify(c.binding)}'>Bind</button>`
+                  : ''}
+            </div>`;
+        }).join('')}
+      </div>`;
+  } else {
+    const items = s.macros.filter(m => !q || m.name.toLowerCase().includes(q));
+    body = `
+      <button class="create-macro-btn" data-new-macro ${s.macroStudio?.isNew ? 'disabled' : ''}>${s.macroStudio?.isNew ? 'Creating Macro…' : '+ Create New Macro'}</button>
+      <div class="lib-list">
+        ${items.map(m => {
+          const mb = macroBinding(m);
+          const meta = macroMetaFor(m.id);
+          const isAsgn = curBinding && equal(curBinding, mb);
+          const isEd = s.macroStudio && s.macroStudio.draft?.id === m.id;
+          const modeLbl = MACRO_TYPES.find(t => t.id === m.mode)?.label || m.mode;
+          return `
+            <div class="macro-card ${isAsgn || isEd ? 'assigned' : ''}" draggable="true" data-drag-binding='${JSON.stringify(mb)}' data-macro-card="${m.id}">
+              <div class="macro-card-main">
+                <div style="min-width:0;">
+                  <div class="item-label" style="display:flex; align-items:center; gap:6px;">
+                    ${meta.color ? `<span style="width:7px; height:7px; border-radius:99px; background:${meta.color}; flex-shrink:0;"></span>` : ''}
+                    <span style="overflow:hidden; text-overflow:ellipsis;">${esc(m.name)}</span>
+                  </div>
+                  <div class="mono item-meta">${esc(modeLbl)} · ${m.steps.length} steps</div>
+                </div>
+              </div>
+              ${!inMacroEdit && s.selectedSlot !== null ? `<button class="row-bind-btn" data-row-bind='${JSON.stringify(mb)}'>Bind</button>` : ''}
+              <button class="macro-edit-btn" data-edit-macro="${m.id}">Edit</button>
+            </div>`;
+        }).join('')}
+      </div>`;
+  }
 
   return `
-  <svg viewBox="0 0 220 340" fill="none" xmlns="http://www.w3.org/2000/svg" aria-label="Logitech G502 HERO schematic">
-    <!-- Cable stub -->
-    <path d="M110 4V22" stroke="var(--mouse-stroke)" stroke-width="5" stroke-linecap="round"/>
-    <!-- Asymmetric G502 outer silhouette with thumb wing -->
-    <path d="M110 20 C76 20 56 38 52 72 L46 138 C40 148 30 162 30 180 C30 202 42 214 48 228 L52 256 C58 298 80 324 112 324 C146 324 168 296 174 252 L176 168 C176 112 174 74 168 48 C162 28 140 20 110 20 Z"
-          fill="var(--mouse-body)" stroke="var(--mouse-stroke)" stroke-width="2"/>
-    <!-- Left main click (slot 0) -->
-    <path d="M108 23 C82 23 64 38 58 68 L55 128 L104 128 L104 23 Z" ${hi(0)} stroke-width="1.5"/>
-    <!-- Right main click (slot 1) -->
-    <path d="M112 23 C138 23 158 38 164 68 L168 128 L116 128 L116 23 Z" ${hi(1)} stroke-width="1.5"/>
-    <!-- Scroll wheel well + wheel (slot 2) -->
-    <rect x="102" y="42" width="16" height="46" rx="7" ${hi(2)} stroke-width="1.6"/>
-    <path d="M106 52h8M106 60h8M106 68h8M106 76h8" stroke="var(--mouse-stroke)" stroke-width="1.3" stroke-linecap="round"/>
-    <!-- Wheel mode toggle + G9 -->
-    <rect x="105" y="96" width="10" height="14" rx="3" fill="var(--mouse-detail)" stroke="var(--mouse-stroke)" stroke-width="1.2"/>
-    <rect x="106" y="116" width="8" height="10" rx="2" fill="var(--mouse-detail)" stroke="var(--mouse-stroke)" stroke-width="1.2"/>
-    <!-- G8 / G7 DPI buttons along left edge of LMB -->
-    <path d="M56 62 L66 64 L64 88 L54 86 Z" fill="var(--mouse-detail)" stroke="var(--mouse-stroke)" stroke-width="1.2"/>
-    <path d="M54 92 L64 94 L62 118 L52 116 Z" fill="var(--mouse-detail)" stroke="var(--mouse-stroke)" stroke-width="1.2"/>
-    <!-- Thumb buttons: Forward (slot 4), Back (slot 3), Sniper -->
-    <path d="M48 134 L56 138 L55 162 L46 158 Z" ${hi(4)} stroke-width="1.3"/>
-    <path d="M46 166 L55 169 L55 193 L46 190 Z" ${hi(3)} stroke-width="1.3"/>
-    <path d="M36 172 L43 175 L43 196 L36 193 Z" fill="var(--mouse-detail)" stroke="var(--mouse-stroke)" stroke-width="1.2"/>
-    <!-- Angled palm contour lines (G502 geometric facets) -->
-    <path d="M56 132 L104 142 L116 142 L168 132" stroke="var(--mouse-stroke)" stroke-width="1.2" opacity="0.6"/>
-    <path d="M62 248 L112 224 L162 248" stroke="var(--mouse-stroke)" stroke-width="1.2" opacity="0.45"/>
-    <!-- DPI Indicator LEDs (Lighting Zone 2) -->
-    <g>
-      <path d="M62 150 L74 145 L75 149 L63 154 Z" ${dpiBar(1)}/>
-      <path d="M61 159 L73 154 L74 158 L62 163 Z" ${dpiBar(2)}/>
-      <path d="M60 168 L72 163 L73 167 L61 172 Z" ${dpiBar(3)}/>
-    </g>
-    <!-- Palm G Logo (Lighting Zone 1) -->
-    <path d="M112 246 C100 246 92 255 92 267 C92 279 100 288 112 288 C122 288 130 281 130 270 L130 264 L112 264 L112 270 L123 270 C122 277 118 281 112 281 C104 281 99 275 99 267 C99 259 104 253 112 253 C117 253 121 255 123 259 L129 255 C125 249 119 246 112 246 Z"
-          ${lighting ? zoneAttrs(z0, 0) : 'fill="var(--mouse-detail)"'}/>
+    <section class="lib-panel">
+      <div class="lib-tabs">
+        ${[['keys','Keys'],['system','System'],['macros','Macros']].map(([id, lbl]) => `
+          <button class="lib-tab ${s.btnTab === id ? 'active' : ''}" data-btntab="${id}">${lbl}</button>
+        `).join('')}
+      </div>
+      ${body}
+    </section>`;
+}
+
+function studioMouseSvg() {
+  const s = state;
+  const coords = [
+    [75, 76], [135, 76], [105, 64],
+    [49, 174], [50, 142],
+    [57, 70], [55, 100], [37, 180], [105, 144],
+    [118, 64], [92, 64],
+  ];
+  return `
+  <svg viewBox="0 0 210 315" style="width:215px; height:auto; margin:0 auto; display:block; position:relative; z-index:5;" fill="none">
+    <path d="M105 18 C73 18 54 36 50 68 L44 132 C38 142 29 156 29 173 C29 194 40 205 46 218 L50 245 C56 284 77 302 106 302 C138 302 158 282 164 242 L166 160 C166 108 164 72 158 46 C152 26 132 18 105 18 Z"
+          fill="#1b1d23" stroke="rgba(255,255,255,0.18)" stroke-width="1.6"/>
+    <path d="M102 21 C78 21 62 36 56 64 L53 122 L99 122 L99 21 Z" fill="#23262e" stroke="rgba(255,255,255,0.14)" stroke-width="1.2"/>
+    <path d="M108 21 C132 21 150 36 155 64 L158 122 L111 122 L111 21 Z" fill="#23262e" stroke="rgba(255,255,255,0.14)" stroke-width="1.2"/>
+    <rect x="97" y="42" width="16" height="44" rx="6" fill="#2d313c" stroke="rgba(255,255,255,0.22)" stroke-width="1.3"/>
+    <rect x="100" y="136" width="10" height="16" rx="2.5" fill="#2b2f39" stroke="rgba(255,255,255,0.16)" stroke-width="1.1"/>
+    <path d="M53 56 L64 59 L62 82 L51 79 Z" fill="#2b2f39" stroke="rgba(255,255,255,0.16)" stroke-width="1.1"/>
+    <path d="M51 87 L62 90 L60 113 L49 110 Z" fill="#2b2f39" stroke="rgba(255,255,255,0.16)" stroke-width="1.1"/>
+    <path d="M45 128 L55 131 L54 155 L44 152 Z" fill="#2b2f39" stroke="rgba(255,255,255,0.16)" stroke-width="1.1"/>
+    <path d="M44 159 L54 162 L54 186 L44 183 Z" fill="#2b2f39" stroke="rgba(255,255,255,0.16)" stroke-width="1.1"/>
+    <path d="M33 166 L42 169 L42 194 L33 191 Z" fill="#2b2f39" stroke="rgba(255,255,255,0.16)" stroke-width="1.1"/>
+    <circle cx="106" cy="242" r="15" fill="rgba(255,255,255,0.06)"/>
+    ${coords.map(([x, y], i) => {
+      const isSel = s.selectedSlot === i;
+      const isHov = s.hoverSlot === i;
+      const isOver = s.dropSlot === i;
+      const isDis = s.settings?.buttons[i]?.kind === 'disabled';
+      const lit = isSel || isHov || isOver;
+      return `
+        <g style="cursor:pointer;" data-slot="${i}" data-drop-slot="${i}" data-hover-slot="${i}">
+          <circle cx="${x}" cy="${y}" r="${isOver ? 14 : lit ? 10.5 : 7.5}" fill="${lit ? 'var(--a-soft)' : 'rgba(255,255,255,0.07)'}"/>
+          <circle data-mouse-dot="${i}" cx="${x}" cy="${y}" r="${lit ? 5 : 3.6}" fill="${isSel ? (isDis ? '#ef4444' : 'var(--a)') : isHov ? '#ffffff' : '#9ea3b2'}"/>
+        </g>`;
+    }).join('')}
   </svg>`;
 }
 
-// ---------- Helpers ----------
+function updateConnectors() {
+  const grid = document.getElementById('studio-grid');
+  const svg = document.getElementById('connector-layer');
+  if (!grid || !svg) return;
+  const gRect = grid.getBoundingClientRect();
 
-let toastTimer;
-function toast(message, kind = 'info') {
-  const elNode = $('toast');
-  elNode.textContent = message;
-  elNode.dataset.kind = kind;
-  elNode.hidden = false;
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { elNode.hidden = true; }, kind === 'error' ? 9000 : 5000);
+  const drawLine = (idx, color, width, opacity) => {
+    const card = grid.querySelector(`.slot-card[data-slot="${idx}"]`);
+    const dot = grid.querySelector(`[data-mouse-dot="${idx}"]`);
+    if (!card || !dot) return '';
+    const cRect = card.getBoundingClientRect();
+    const dRect = dot.getBoundingClientRect();
+    const isLeft = cRect.left < dRect.left;
+    const x1 = (isLeft ? cRect.right : cRect.left) - gRect.left;
+    const y1 = (cRect.top + cRect.height / 2) - gRect.top;
+    const x2 = (dRect.left + dRect.width / 2) - gRect.left;
+    const y2 = (dRect.top + dRect.height / 2) - gRect.top;
+    const midX = x1 + (x2 - x1) * 0.42;
+    return `
+      <path d="M ${x1} ${y1} L ${midX} ${y1} L ${x2} ${y2}"
+        stroke="${color}" stroke-width="${width}" stroke-opacity="${opacity}"
+        stroke-linecap="round" stroke-linejoin="round" fill="none" />
+      <circle cx="${x1}" cy="${y1}" r="3.2" fill="${color}" />`;
+  };
+
+  let paths = '';
+  if (state.hoverSlot !== null && state.hoverSlot !== state.selectedSlot && state.hoverSlot !== state.dropSlot) {
+    paths += drawLine(state.hoverSlot, '#c4c9d6', 1.7, 0.9);
+  }
+  if (state.dropSlot !== null && state.dropSlot !== state.selectedSlot) {
+    paths += drawLine(state.dropSlot, 'var(--a)', 2.2, 1);
+  }
+  if (state.selectedSlot !== null) {
+    const selDis = state.settings?.buttons[state.selectedSlot]?.kind === 'disabled';
+    paths += drawLine(state.selectedSlot, selDis ? '#ef4444' : 'var(--a)', 2, 1);
+  }
+  svg.innerHTML = paths;
+
+  grid.querySelectorAll('[data-mouse-dot]').forEach(dot => {
+    const i = Number(dot.dataset.mouseDot);
+    const isSel = i === state.selectedSlot || i === state.dropSlot;
+    const isHov = i === state.hoverSlot && !isSel;
+    const isDis = state.settings?.buttons[i]?.kind === 'disabled';
+    dot.setAttribute('fill', isSel ? (isDis && i !== state.dropSlot ? '#ef4444' : 'var(--a)') : isHov ? '#ffffff' : '#9ea3b2');
+    dot.setAttribute('r', isSel ? '5.2' : isHov ? '4.8' : '3.6');
+  });
 }
 
-function ask({ title, items = [], note = '', ok }) {
-  const dlg = $('confirm');
-  $('confirm-h').textContent = title;
-  $('confirm-list').replaceChildren(...items.map(t => Object.assign(document.createElement('li'), { textContent: t })));
-  $('confirm-list').hidden = items.length === 0;
-  $('confirm-note').textContent = note;
-  $('confirm-ok').textContent = ok;
-  dlg.returnValue = '';
-  dlg.showModal();
-  return new Promise(resolve => dlg.addEventListener('close', () => resolve(dlg.returnValue === 'ok'), { once: true }));
+function miniMouseIcon(button) {
+  const isRight = button === 2;
+  const isMid = button === 3;
+  const isM4 = button === 4;
+  const isM5 = button === 5;
+  const isLeft = !isRight && !isMid && !isM4 && !isM5;
+  return `
+    <svg width="34" height="50" viewBox="0 0 26 36" fill="none">
+      <rect x="4" y="2" width="20" height="32" rx="10" stroke="#e5e7eb" stroke-width="1.35"/>
+      ${isLeft ? `<path d="M14 2.7 C8.8 2.7 4.7 6.8 4.7 12 L4.7 16.5 L13.4 16.5 L13.4 2.7 Z" fill="#ffffff"/>` : ''}
+      ${isRight ? `<path d="M14 2.7 C19.2 2.7 23.3 6.8 23.3 12 L23.3 16.5 L14.6 16.5 L14.6 2.7 Z" fill="#ffffff"/>` : ''}
+      ${isMid ? `<rect x="12.2" y="6" width="3.6" height="8" rx="1.8" fill="#ffffff"/>` : ''}
+      ${isM5 ? `<rect x="1" y="13" width="3.4" height="6.5" rx="1.4" fill="#ffffff"/>` : ''}
+      ${isM4 ? `<rect x="1" y="21" width="3.4" height="6.5" rx="1.4" fill="#ffffff"/>` : ''}
+    </svg>`;
 }
 
-function el(tag, props = {}, ...children) {
-  const node = Object.assign(document.createElement(tag), props);
-  node.append(...children);
-  return node;
+function renderMacroStudio() {
+  const ms = state.macroStudio;
+  const m = ms.draft;
+  const meta = ms.meta;
+  const selSet = new Set(ms.selectedSteps || []);
+
+  if (ms.phase === 'pick-type') {
+    return `
+      <div class="macro-studio">
+        <div class="page-head" style="justify-content:flex-end;">
+          <button class="mini-btn danger" data-cancel-macro>Cancel <span class="mono" style="opacity:0.65; margin-left:4px; font-size:11px;">Esc</span></button>
+        </div>
+        <div style="flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:30px;">
+          <input id="macro-name" type="text" value="${esc(m.name)}"
+            style="font-size:24px; font-weight:700; text-align:center; background:transparent; color:var(--t1); border-bottom:2px solid var(--div); padding:6px 14px; width:280px;" />
+          <div style="font-size:11.5px; font-weight:700; letter-spacing:0.09em; text-transform:uppercase; color:var(--t2);">
+            Select a type of macro you want to create
+          </div>
+          <div class="macro-type-grid">
+            ${MACRO_TYPES.map((t, idx) => `
+              <button class="macro-type-tile" data-pick-macro-type="${t.id}" title="${t.label} (Press ${idx + 1})">
+                <span class="tile-kbd mono">${idx + 1}</span>
+                <span>${t.icon}</span>
+                <span class="macro-type-label">${t.label}</span>
+              </button>`).join('')}
+          </div>
+        </div>
+        <div style="height:20px;"></div>
+      </div>`;
+  }
+
+  let displaySteps = [];
+  if (meta.showDownUp) {
+    displaySteps = m.steps.map((st, idx) => ({ ...st, idx }));
+  } else {
+    for (let i = 0; i < m.steps.length; i++) {
+      const st = m.steps[i];
+      if (st.kind === 'keyUp' || st.kind === 'mouseUp') continue;
+      displaySteps.push({ ...st, idx: i, collapsed: true });
+    }
+  }
+
+  const timelineItems = displaySteps.map(st => {
+    const isSel = selSet.has(st.idx);
+    if (st.kind === 'delay') {
+      if (meta.useStdDelay) return '';
+      return `
+        <div class="ghub-delay-frac mono ${isSel ? 'selected' : ''}" data-select-step="${st.idx}">
+          <button class="ghub-event-del" data-del-step="${st.idx}" title="Remove delay">${X_ICON}</button>
+          <input class="delay-input mono" type="number" min="1" max="65535" value="${st.ms}" data-step-ms="${st.idx}" />
+          <div class="ghub-delay-bar"></div>
+          <div class="ghub-delay-unit">ms</div>
+        </div>`;
+    }
+    const isDown = !st.collapsed && st.kind.endsWith('Down');
+    const isUp = !st.collapsed && st.kind.endsWith('Up');
+    const isMouse = st.kind === 'mouseDown' || st.kind === 'mouseUp';
+    const keyLbl = isMouse ? `M${st.button}` : bindingLabel({ kind: 'key', modifiers: st.modifiers || 0, key: st.code });
+    const visual = isMouse ? miniMouseIcon(st.button) : `<div class="ghub-keycap mono">${esc(keyLbl)}</div>`;
+    return `
+      <div class="ghub-event ${isSel ? 'selected' : ''}" data-select-step="${st.idx}" title="${esc(keyLbl)} (${st.kind})">
+        <button class="ghub-event-del" data-del-step="${st.idx}" title="Remove step">${X_ICON}</button>
+        <div class="ghub-arrow-slot">${isUp ? '▲' : ''}</div>
+        ${visual}
+        <div class="ghub-arrow-slot">${isDown ? '▼' : ''}</div>
+      </div>`;
+  }).join('');
+
+  return `
+    <div class="macro-studio">
+      <div class="ghub-macro-top">
+        <div class="ghub-macro-left">
+          <div class="macro-title-row">
+            <button class="macro-dot-trigger" data-toggle-color-pop title="Macro colour"
+              style="${meta.color ? `background:${meta.color}; box-shadow:none;` : ''}"></button>
+            <input id="macro-name" class="ghub-macro-title" type="text" value="${esc(m.name)}" />
+            ${ms.colorPopOpen ? `
+              <div class="macro-color-pop">
+                ${MACRO_COLORS.map(c => `
+                  <button class="macro-swatch ${c ? '' : 'blank'}" data-set-macro-color="${c || ''}" title="${c || 'No colour'}"
+                    style="${c ? `background:${c};` : ''} ${meta.color === c ? 'outline:2px solid #fff; outline-offset:2px;' : ''}"></button>
+                `).join('')}
+              </div>
+            ` : ''}
+          </div>
+          <div class="ghub-types-row">
+            <span class="ghub-types-label">Types</span>
+            <div class="type-seg">
+              ${MACRO_TYPES.map(t => `
+                <button class="type-icon-btn ${m.mode === t.id ? 'active' : ''}" data-macro-mode="${t.id}" title="${t.label}">
+                  ${t.icon.replace(/width="26" height="26"/g, 'width="20" height="20"')}
+                </button>`).join('')}
+            </div>
+          </div>
+        </div>
+
+        <div class="ghub-macro-opts">
+          <div class="toggle-row" data-toggle-std-delay>
+            <div class="toggle-left">
+              <span class="toggle-pill ${meta.useStdDelay ? 'on' : ''}"></span>
+              <span>Standard Delays</span>
+            </div>
+            <div class="std-ms-pill mono" style="opacity:${meta.useStdDelay ? 1 : 0.45};">
+              <input class="std-ms-input mono" type="number" min="1" max="5000" value="${meta.stdDelayMs}" data-macro-std-ms ${meta.useStdDelay ? '' : 'disabled'} />
+              <span>ms</span>
+            </div>
+          </div>
+
+          <div class="toggle-row" data-toggle-down-up>
+            <div class="toggle-left">
+              <span class="toggle-pill ${meta.showDownUp ? 'on' : ''}"></span>
+              <span>Show Key Down / Up</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="ghub-timeline-stage" data-rec-surface data-macro-drop>
+        ${selSet.size > 0 ? `
+          <div class="ghub-sel-bar">
+            <span class="mono" style="color:var(--a); font-weight:700;">${selSet.size} selected</span>
+            <button class="icon-del-btn sm" data-del-selected-steps title="Delete selected steps">${ICONS.trash.replace(/width="16" height="16"/g, 'width="13" height="13"')}</button>
+            <button class="mini-btn" data-clear-step-sel style="padding:3px 8px;">Clear</button>
+          </div>
+        ` : ''}
+        <div class="ghub-timeline-flow">
+          ${timelineItems}
+
+          ${ms.recording ? `
+            <button class="ghub-menu-pill gp-rec recording" data-toggle-rec>
+              <span class="pill-ico" style="background:#ffffff; color:#e11d48;">
+                <svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor"><rect x="1" y="1" width="8" height="8" rx="1.5"/></svg>
+              </span>
+              <span>Stop Recording (Press keys or click here)</span>
+            </button>
+          ` : `
+            <div class="ghub-add-wrap">
+              <button class="ghub-plus-btn" data-toggle-add-menu title="${ms.addMenuOpen ? 'Close' : 'Add action'}">
+                ${ms.addMenuOpen
+                  ? '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>'
+                  : '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>'}
+              </button>
+              ${ms.addMenuOpen ? `
+                <div class="ghub-add-menu">
+                  <button class="ghub-menu-pill gp-rec" data-toggle-rec>
+                    <span class="pill-ico" style="background:#ff1e4d; box-shadow:inset 0 0 0 1.8px #ffffff;"></span>
+                    <span>Record Keystrokes</span>
+                  </button>
+                  <button class="ghub-menu-pill gp-text" data-add-step="text">
+                    <span class="pill-ico" style="background:#f5c518; color:#181207; font-family:Georgia,serif; font-size:13px; font-weight:800;">T</span>
+                    <span>Text &amp; Emojis</span>
+                  </button>
+                  <button class="ghub-menu-pill gp-delay" data-add-step="delay">
+                    <span class="pill-ico" style="background:#aeb6cc; color:#181c26;">
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 2h14M5 22h14M6 2v4a6 6 0 0 0 6 6 6 6 0 0 0 6-6V2M6 22v-4a6 6 0 0 1 6-6 6 6 0 0 1 6 6v4"/></svg>
+                    </span>
+                    <span>Delay</span>
+                  </button>
+                </div>
+              ` : ''}
+            </div>
+          `}
+        </div>
+      </div>
+
+      <div class="ghub-macro-foot">
+        ${!ms.isNew ? (ms.confirmDelete ? `
+          <button class="mini-btn" data-confirm-delete-macro="${m.id}" style="position:absolute; left:0; background:#dc2626; color:#ffffff; padding:8px 14px; border-radius:99px; font-weight:700;">
+            Delete?
+          </button>
+        ` : `
+          <button class="icon-del-btn" data-arm-delete-macro title="Delete macro (Delete)" style="position:absolute; left:0;">
+            ${ICONS.trash}
+          </button>
+        `) : ''}
+        <button class="ghub-foot-btn ghub-foot-reset" data-cancel-macro>Cancel</button>
+        <button class="ghub-foot-btn ghub-foot-save" data-save-macro>Save</button>
+      </div>
+    </div>`;
 }
 
-async function busy(fn) {
-  if (state.busy) return;
-  state.busy = true;
-  document.body.setAttribute('aria-busy', 'true');
-  const regions = [document.querySelector('.topbar'), $('banners'), $('editor'), $('savebar')];
-  for (const r of regions) if (r) r.inert = true;
-  try {
-    await fn();
-  } catch (err) {
-    toast(String(err), 'error');
-  } finally {
-    state.busy = false;
-    for (const r of regions) if (r) r.inert = false;
-    document.body.removeAttribute('aria-busy');
+function renderButtonsMain() {
+  const s = state;
+  if (s.macroStudio) return renderMacroStudio();
+
+  const leftSlots = [0, 5, 6, 4, 3, 7];
+  const rightSlots = [1, 2, 10, 9, 8];
+  const dragging = Boolean(s.dragPayload);
+  const hasSel = s.selectedSlot !== null;
+  const selShort = hasSel ? SLOT_META[s.selectedSlot].short : '';
+  const isDisabled = hasSel && s.settings.buttons[s.selectedSlot]?.kind === 'disabled';
+  const canUndoReset = Boolean(hasSel && s.undo.reset && s.undo.reset.slot === s.selectedSlot);
+  const hasChanges = s.settings && s.initialSettings && !equal(s.settings, s.initialSettings);
+
+  const slotCard = idx => {
+    const meta = SLOT_META[idx];
+    const b = s.settings.buttons[idx];
+    const lbl = bindingLabel(b, s.macros);
+    const isSel = s.selectedSlot === idx;
+    const isHov = s.hoverSlot === idx;
+    const isOver = s.dropSlot === idx;
+    const isDis = b.kind === 'disabled';
+    return `
+      <div class="slot-card ${isSel ? 'selected' : ''} ${isDis ? 'is-disabled' : ''} ${isHov ? 'hovered' : ''} ${dragging ? 'drag-ready' : ''} ${isOver ? 'drop-over' : ''} ${idx === 4 ? 'side-start' : ''}"
+           draggable="true" data-drag-slot="${idx}" data-slot="${idx}" data-drop-slot="${idx}" data-hover-slot="${idx}">
+        <div class="slot-card-top">
+          <span class="slot-name">${esc(meta.slot)}</span>
+          <span class="mono" style="font-size:10px; color:var(--t3);">${meta.side === 'side' ? 'SIDE' : 'TOP'}</span>
+        </div>
+        <div class="slot-action ${isDis ? 'disabled-act' : ''}">${esc(isDis ? 'Disabled' : lbl)}</div>
+      </div>`;
+  };
+
+  return `
+    <div class="stage-wrap">
+      <div class="page-head">
+        <h2 class="page-title">Buttons</h2>
+        <div style="display:flex; align-items:center; gap:7px;">
+          ${canUndoReset
+            ? `<button class="mini-btn undo" data-undo="reset">↶ Undo</button>`
+            : `<button class="mini-btn" data-reset-slot="${hasSel ? s.selectedSlot : ''}" ${hasSel ? '' : 'disabled'}>Reset${hasSel ? ' ' + esc(selShort) : ''}</button>`}
+          ${isDisabled
+            ? `<button class="mini-btn accent" data-enable-slot="${s.selectedSlot}">Enable</button>`
+            : `<button class="mini-btn danger" data-disable-slot="${hasSel ? s.selectedSlot : ''}" ${hasSel ? '' : 'disabled'}>Disable</button>`}
+          <span class="hdr-divider"></span>
+          <button class="mini-btn mono" data-global-undo ${s.history.length ? '' : 'disabled'} title="Undo (Ctrl+Z)" style="min-width:44px; text-align:center;">↶${s.history.length ? ' ' + s.history.length : ''}</button>
+          <button class="mini-btn mono" data-global-redo ${s.future.length ? '' : 'disabled'} title="Redo (Ctrl+Y)" style="min-width:44px; text-align:center;">↷${s.future.length ? ' ' + s.future.length : ''}</button>
+          <button class="mini-btn danger" data-global-revert ${hasChanges ? '' : 'disabled'} title="Revert all changes">Revert All</button>
+        </div>
+      </div>
+
+      <div class="studio-grid" id="studio-grid">
+        <svg class="connector-layer" id="connector-layer"></svg>
+        <div class="btn-col">${leftSlots.map(slotCard).join('')}</div>
+        <div>${studioMouseSvg()}</div>
+        <div class="btn-col">${rightSlots.map(slotCard).join('')}</div>
+      </div>
+    </div>`;
+}
+
+function renderDpiMain() {
+  const s = state;
+  const st = s.settings;
+  const curDpi = st.dpiStages[s.selectedStage] ?? st.dpiStages[0];
+  const canUndoRemove = Boolean(s.undo.dpiRemove);
+  return `
+    <div style="display:flex; flex-direction:column; gap:16px; height:100%;">
+      <div class="page-head"><h2 class="page-title">Sensitivity (DPI)</h2></div>
+
+      <div class="surf dpi-card">
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:10px;">
+          <div style="display:flex; align-items:center; gap:12px;">
+            <span style="font-size:var(--fs-label); font-weight:700; text-transform:uppercase; letter-spacing:0.06em; color:var(--t3);">DPI Speeds</span>
+            <button class="mini-btn" data-add-stage ${st.dpiStages.length >= 5 ? 'disabled' : ''}>+ Add</button>
+          </div>
+          <div style="display:flex; align-items:center; gap:16px; font-size:var(--fs-control); color:var(--t2);">
+            <span style="display:inline-flex; align-items:center; gap:6px;"><i style="width:9px; height:9px; border-radius:99px; background:var(--a); display:inline-block;"></i> Default</span>
+            <span style="display:inline-flex; align-items:center; gap:6px;"><i style="width:9px; height:9px; border-radius:2px; transform:rotate(45deg); background:var(--shift); display:inline-block;"></i> DPI Shift</span>
+          </div>
+        </div>
+
+        <div class="track-wrap" data-track>
+          <div class="track-line"></div>
+          ${st.dpiStages.map((v, i) => {
+            const sel = i === s.selectedStage, isDef = i === st.defaultStage, isShift = i === st.shiftStage;
+            return `
+              <button class="dpi-pin" data-stage="${i}" style="left:${dpiPct(v)}%; z-index:${sel ? 10 : 2};">
+                <span class="dpi-pin-val mono" style="color:${sel ? 'var(--a)' : 'var(--t2)'}; text-decoration:${isDef ? 'underline' : 'none'}; text-underline-offset:3px;">${v}</span>
+                <span class="dpi-pin-dot" style="background:${isDef ? 'var(--a)' : isShift ? 'var(--shift)' : 'var(--t1)'}; border-radius:${isShift ? '3px' : '99px'}; transform:${isShift ? 'rotate(45deg)' : 'none'} ${sel ? 'scale(1.22)' : ''}; box-shadow:${sel ? '0 0 0 5px var(--a-soft)' : 'none'};"></span>
+              </button>`;
+          }).join('')}
+        </div>
+
+        <div class="dpi-ticks mono">
+          ${[100,400,800,1600,3200,6400,12800,25600].map((t, idx, arr) => `
+            <span class="dpi-tick" style="left:${dpiPct(t)}%; transform:${idx === 0 ? 'none' : idx === arr.length - 1 ? 'translateX(-100%)' : 'translateX(-50%)'};">${t >= 1000 ? (t / 1000) + 'k' : t}</span>
+          `).join('')}
+        </div>
+
+        <div class="dpi-controls">
+          <div class="nudge-group" data-wheel-dpi>
+            <button class="nudge-btn mono" data-nudge="-50">−50</button>
+            <div style="padding:0 10px; display:flex; align-items:baseline; gap:4px;">
+              <input type="number" class="dpi-direct-input mono" data-dpi-input min="100" max="25600" step="50" value="${curDpi}" title="Type exact DPI or scroll wheel" />
+              <span class="mono" style="font-size:var(--fs-label); color:var(--t3);">DPI</span>
+            </div>
+            <button class="nudge-btn mono" data-nudge="50">+50</button>
+          </div>
+
+          <div style="display:flex; align-items:center; gap:8px;">
+            <button class="mini-btn" data-set-def style="background:${s.selectedStage === st.defaultStage ? 'var(--a)' : 'var(--bg-canvas)'}; color:${s.selectedStage === st.defaultStage ? 'var(--a-fg)' : 'var(--t2)'};">Default</button>
+            <button class="mini-btn" data-set-shift style="background:${s.selectedStage === st.shiftStage ? 'var(--shift)' : 'var(--bg-canvas)'}; color:${s.selectedStage === st.shiftStage ? '#181207' : 'var(--t2)'};">DPI Shift</button>
+            ${canUndoRemove
+              ? `<button class="mini-btn undo" data-undo="dpiRemove">↶ Undo</button>`
+              : `<button class="icon-del-btn" data-del-stage ${st.dpiStages.length < 2 ? 'disabled' : ''} title="Remove DPI stage" style="width:32px; height:32px;">${ICONS.trash.replace(/width="16" height="16"/g, 'width="14" height="14"')}</button>`}
+          </div>
+        </div>
+      </div>
+
+      <div class="surf" style="border-radius:16px; padding:16px 24px; display:flex; align-items:center; justify-content:space-between; gap:12px;">
+        <span style="font-size:var(--fs-section); font-weight:600;">Report Rate</span>
+        <div style="display:inline-flex; gap:4px; padding:4px; border-radius:11px; background:var(--bg-canvas);">
+          ${RATES.map(hz => `
+            <button data-rate="${hz}" class="mono" style="padding:7px 14px; border-radius:8px; font-size:var(--fs-control); font-weight:600; background:${st.reportRateHz === hz ? 'var(--a)' : 'transparent'}; color:${st.reportRateHz === hz ? 'var(--a-fg)' : 'var(--t2)'};">${hz} Hz</button>
+          `).join('')}
+        </div>
+      </div>
+    </div>`;
+}
+
+function zoneColorHex(z) {
+  return z.color ? rgbToHex(z.color) : '#5B9BF8';
+}
+function lightingMouseSvg() {
+  const z0 = state.settings.lighting[0], z1 = state.settings.lighting[1];
+  const ledAttr = (z, idx) => {
+    const op = Math.max(0.15, (z.brightness ?? 100) / 100);
+    const col = zoneColorHex(z);
+    if (z.kind === 'off') return `fill="#252830" data-zone="${idx}" style="cursor:pointer;"`;
+    if (z.kind === 'fixed') return `fill="${col}" fill-opacity="${op}" data-zone="${idx}" style="cursor:pointer;"`;
+    if (z.kind === 'breathing') return `fill="${col}" data-zone="${idx}" class="led-breath" style="cursor:pointer; --dur:${(z.periodMs || 4000) / 1000}s; --max-op:${op}"`;
+    return `fill="#5b9bf8" data-zone="${idx}" class="led-cycle" style="cursor:pointer; --dur:${(z.periodMs || 8000) / 1000}s; --max-op:${op}"`;
+  };
+  return `
+  <svg viewBox="0 0 210 310" style="width:185px; height:auto;" fill="none">
+    <path d="M105 18 C73 18 54 36 50 68 L44 132 C38 142 29 156 29 173 C29 194 40 205 46 218 L50 245 C56 284 77 302 106 302 C138 302 158 282 164 242 L166 160 C166 108 164 72 158 46 C152 26 132 18 105 18 Z"
+          fill="#191b20" stroke="rgba(255,255,255,0.16)" stroke-width="1.5"/>
+    <path d="M102 21 C78 21 62 36 56 64 L53 122 L99 122 L99 21 Z" fill="#23262d" stroke="rgba(255,255,255,0.14)" stroke-width="1.2"/>
+    <path d="M108 21 C132 21 150 36 155 64 L158 122 L111 122 L111 21 Z" fill="#23262d" stroke="rgba(255,255,255,0.14)" stroke-width="1.2"/>
+    <rect x="97" y="42" width="16" height="44" rx="6" fill="#2b2f39" stroke="rgba(255,255,255,0.18)" stroke-width="1.2"/>
+    <g>
+      <path d="M62 142 L74 137 L75 141 L63 146 Z" ${ledAttr(z1, 1)}/>
+      <path d="M61 151 L73 146 L74 150 L62 155 Z" ${ledAttr(z1, 1)}/>
+      <path d="M60 160 L72 155 L73 159 L61 164 Z" ${ledAttr(z1, 1)}/>
+    </g>
+    <circle cx="106" cy="244" r="16" ${ledAttr(z0, 0)}/>
+  </svg>`;
+}
+
+function renderLightingMain() {
+  const s = state;
+  const z = s.settings.lighting[s.selectedZone];
+  const hex = zoneColorHex(z);
+  const hasColor = z.kind === 'fixed' || z.kind === 'breathing';
+  const hasRate = z.kind === 'breathing' || z.kind === 'cycle';
+  const hasBright = z.kind !== 'off';
+  const bright = z.brightness ?? 100;
+  const rate = z.periodMs ?? 5000;
+  const canUndoSync = Boolean(s.undo.syncZones);
+  return `
+    <div style="display:flex; flex-direction:column; gap:16px; height:100%; min-height:0;">
+      <div class="page-head"><h2 class="page-title">Lighting</h2></div>
+      <div style="display:grid; grid-template-columns:5fr 7fr; gap:16px; flex:1; min-height:0;">
+        <div class="surf" style="border-radius:16px; padding:20px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:16px;">
+          ${lightingMouseSvg()}
+          <div style="display:flex; gap:8px;">
+            ${[0, 1].map(i => {
+              const zn = s.settings.lighting[i];
+              return `
+                <button data-zone="${i}" style="padding:7px 12px; border-radius:9px; font-size:var(--fs-control); font-weight:600; display:inline-flex; align-items:center; gap:8px; background:${i === s.selectedZone ? 'var(--bg-elev)' : 'var(--bg-canvas)'}; color:${i === s.selectedZone ? 'var(--t1)' : 'var(--t3)'};">
+                  <span style="width:9px; height:9px; border-radius:99px; background:${zn.kind === 'off' ? '#323640' : zoneColorHex(zn)};"></span>
+                  <span>Zone ${i + 1}</span>
+                </button>`;
+            }).join('')}
+          </div>
+        </div>
+
+        <div class="surf" style="border-radius:16px; padding:22px; display:flex; flex-direction:column; justify-content:space-between;">
+          <div style="display:flex; flex-direction:column; gap:20px;">
+            <div style="display:grid; grid-template-columns:1fr 1fr; gap:4px; padding:4px; border-radius:11px; background:var(--bg-canvas);">
+              ${[0, 1].map(i => `
+                <button data-zone="${i}" style="padding:8px 0; border-radius:8px; font-size:var(--fs-control); font-weight:600; background:${i === s.selectedZone ? 'var(--a)' : 'transparent'}; color:${i === s.selectedZone ? 'var(--a-fg)' : 'var(--t2)'};">Zone ${i + 1}</button>
+              `).join('')}
+            </div>
+
+            <div style="display:flex; flex-direction:column; gap:8px;">
+              <span style="font-size:var(--fs-label); font-weight:700; text-transform:uppercase; letter-spacing:0.06em; color:var(--t3);">Effect</span>
+              <div style="display:grid; grid-template-columns:repeat(4,1fr); gap:4px; padding:4px; border-radius:11px; background:var(--bg-canvas);">
+                ${[['off','Off'],['fixed','Fixed'],['breathing','Breathing'],['cycle','Cycle']].map(([id, lbl]) => `
+                  <button data-effect="${id}" style="padding:8px 0; border-radius:8px; font-size:var(--fs-control); font-weight:600; background:${z.kind === id ? 'var(--a)' : 'transparent'}; color:${z.kind === id ? 'var(--a-fg)' : 'var(--t2)'};">${lbl}</button>
+                `).join('')}
+              </div>
+            </div>
+
+            <div style="display:flex; flex-direction:column; gap:10px; opacity:${hasColor ? 1 : 0.45}; transition:opacity 140ms;">
+              <div style="display:flex; justify-content:space-between;"><span style="font-size:var(--fs-label); font-weight:700; text-transform:uppercase; letter-spacing:0.06em; color:var(--t3);">Colour</span><span class="mono" style="font-size:var(--fs-control); color:var(--t2);">${z.kind === 'cycle' ? 'Rainbow Cycle' : z.kind === 'off' ? 'Off' : hex}</span></div>
+              <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+                ${LIGHT_SWATCHES.map(c => `<button data-lcolor="${c}" style="width:28px; height:28px; border-radius:99px; background:${c}; outline:${hasColor && hex === c.toUpperCase() ? '2px solid var(--a)' : 'none'}; outline-offset:2px;"></button>`).join('')}
+                <label title="Custom colour" style="width:28px; height:28px; border-radius:99px; background:conic-gradient(#ef4444, #eab308, #22c55e, #3b82f6, #a855f7, #ef4444); display:inline-flex; align-items:center; justify-content:center; cursor:pointer; position:relative; overflow:hidden;">
+                  <input type="color" data-lcolor-custom value="${hex}" style="opacity:0; position:absolute; inset:0; width:100%; height:100%; cursor:pointer;" />
+                </label>
+              </div>
+            </div>
+
+            <div style="display:flex; flex-direction:column; gap:16px;">
+              <div style="display:flex; flex-direction:column; gap:6px; opacity:${hasBright ? 1 : 0.4}; transition:opacity 140ms;">
+                <div style="display:flex; justify-content:space-between;"><span style="font-size:var(--fs-label); font-weight:700; text-transform:uppercase; letter-spacing:0.06em; color:var(--t3);">Effect Brightness</span><span class="mono" style="font-size:var(--fs-control); font-weight:600;">${hasBright ? bright + '%' : '—'}</span></div>
+                <input type="range" data-lbright min="1" max="100" step="1" value="${bright}" ${hasBright ? '' : 'disabled'} />
+              </div>
+              <div style="display:flex; flex-direction:column; gap:6px; opacity:${hasRate ? 1 : 0.4}; transition:opacity 140ms;">
+                <div style="display:flex; justify-content:space-between;"><span style="font-size:var(--fs-label); font-weight:700; text-transform:uppercase; letter-spacing:0.06em; color:var(--t3);">Effect Rate</span><span class="mono" style="font-size:var(--fs-control); font-weight:600;">${hasRate ? rate + ' ms' : '—'}</span></div>
+                <input type="range" data-lrate min="1000" max="20000" step="1000" value="${rate}" ${hasRate ? '' : 'disabled'} />
+              </div>
+            </div>
+          </div>
+
+          ${canUndoSync
+            ? `<button data-undo="syncZones" class="mini-btn undo" style="width:100%; padding:10px; text-transform:uppercase; letter-spacing:0.06em;">↶ Undo Sync</button>`
+            : `<button data-sync-zones class="mini-btn" style="width:100%; padding:10px; text-transform:uppercase; letter-spacing:0.06em;">Sync Lighting Zones</button>`}
+        </div>
+      </div>
+    </div>`;
+}
+
+function renderSettingsMain() {
+  const s = state;
+  const curAccentHex = (s.accent === 'custom' ? s.customAccentHex : (ACCENTS.find(x => x.id === s.accent)?.c || '#5b9bf8')).toUpperCase();
+  const unifiedBackups = [
+    ...s.backups.map(b => ({ kind: 'profile', label: `Profile ${b.address}`, savedAt: b.savedAt, file: b.file, address: b.address })),
+    ...s.macroBackups.map(b => ({ kind: 'macro', label: `Macro: ${b.name || `Slot ${b.sector}`}`, savedAt: b.savedAt, file: b.file })),
+  ].sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0)).slice(0, 8);
+  const latestForActive = s.backups.find(b => b.address === s.address);
+
+  return `
+    <div style="display:flex; flex-direction:column; gap:14px; height:100%; overflow-y:auto; padding-right:4px;">
+      <div class="page-head"><h2 class="page-title">Settings</h2></div>
+
+      ${s.writableSlots.length > 1 ? `
+        <div class="surf" style="border-radius:16px; padding:16px 20px; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px;">
+          <span style="font-size:var(--fs-section); font-weight:600;">Duplicate Profile</span>
+          <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+            <div style="display:inline-flex; gap:4px; padding:4px; border-radius:10px; background:var(--bg-canvas);">
+              ${s.writableSlots.map((addr, i) => `
+                <button data-copy-from-btn="${addr}" class="mono" style="padding:5px 10px; border-radius:7px; font-size:var(--fs-control); font-weight:600; background:${s.copyFrom === addr ? 'var(--a)' : 'transparent'}; color:${s.copyFrom === addr ? 'var(--a-fg)' : 'var(--t2)'};">P${i + 1}</button>
+              `).join('')}
+            </div>
+            <span style="color:var(--t3); font-weight:700;">→</span>
+            <div style="display:inline-flex; gap:4px; padding:4px; border-radius:10px; background:var(--bg-canvas);">
+              ${s.writableSlots.map((addr, i) => `
+                <button data-copy-to-btn="${addr}" class="mono" style="padding:5px 10px; border-radius:7px; font-size:var(--fs-control); font-weight:600; background:${s.copyTo === addr ? 'var(--a)' : 'transparent'}; color:${s.copyTo === addr ? 'var(--a-fg)' : 'var(--t2)'};">P${i + 1}</button>
+              `).join('')}
+            </div>
+            <button data-do-copy-profile class="mini-btn accent" ${s.copyFrom === s.copyTo ? 'disabled' : ''}>Copy</button>
+          </div>
+        </div>
+      ` : ''}
+
+      <div class="surf" style="border-radius:16px; padding:16px 20px; display:flex; align-items:center; justify-content:space-between; gap:12px;">
+        <span style="font-size:var(--fs-section); font-weight:600;">Accent Colour</span>
+        <div style="display:flex; align-items:center; gap:10px;">
+          ${ACCENTS.map(x => `<button data-accent="${x.id}" title="${x.name}" style="width:24px; height:24px; border-radius:99px; background:${x.c}; outline:${s.accent === x.id ? '2px solid #f0f1f5' : 'none'}; outline-offset:2px;"></button>`).join('')}
+          <label title="Custom colour" style="width:24px; height:24px; border-radius:99px; background:conic-gradient(#ef4444, #eab308, #22c55e, #3b82f6, #a855f7, #ef4444); outline:${s.accent === 'custom' ? '2px solid #f0f1f5' : 'none'}; outline-offset:2px; cursor:pointer; position:relative; overflow:hidden; flex-shrink:0;">
+            <input type="color" data-accent-custom value="${curAccentHex}" style="opacity:0; position:absolute; inset:0; width:100%; height:100%; cursor:pointer;" />
+          </label>
+          <input type="text" data-accent-hex maxlength="7" value="${curAccentHex}"
+            class="mono" style="width:76px; padding:5px 8px; border-radius:8px; background:var(--bg-canvas); color:var(--t1); font-size:var(--fs-label); font-weight:600; text-align:center;" />
+        </div>
+      </div>
+
+      <div class="surf" style="border-radius:16px; padding:16px 20px; display:flex; align-items:center; justify-content:space-between;">
+        <span style="font-size:var(--fs-section); font-weight:600;">Sound Effects</span>
+        <button data-toggle-sound class="toggle-pill ${s.soundOn ? 'on' : ''}" title="Toggle UI sound effects"></button>
+      </div>
+
+      <div class="surf" style="border-radius:16px; padding:16px 20px; display:flex; align-items:center; justify-content:space-between;">
+        <span style="font-size:var(--fs-section); font-weight:600;">Device Connection</span>
+        <button data-refresh class="mini-btn" style="padding:7px 14px;">Refresh Mouse</button>
+      </div>
+
+      <div class="surf" style="border-radius:16px; padding:18px 20px; display:flex; flex-direction:column; gap:10px;">
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:10px;">
+          <div>
+            <div style="font-size:var(--fs-section); font-weight:600;">Restore Points</div>
+            <div style="font-size:var(--fs-label); color:var(--t3); margin-top:2px;">Saved automatically before every write to your mouse.</div>
+          </div>
+          ${latestForActive ? `<button data-restore-backup="${esc(latestForActive.file)}" class="mini-btn accent">Restore Previous</button>` : ''}
+        </div>
+        ${unifiedBackups.length === 0 ? `<div style="font-size:var(--fs-control); color:var(--t3);">No restore points yet.</div>` : unifiedBackups.map(bk => `
+          <div style="padding:10px 14px; border-radius:11px; background:var(--bg-canvas); display:flex; align-items:center; justify-content:space-between;">
+            <div style="display:flex; align-items:center; gap:10px;">
+              <span style="font-size:var(--fs-control); font-weight:600;">${esc(bk.label)}</span>
+              <span class="mono" style="font-size:var(--fs-label); color:var(--t3);">${formatRelativeWhen(bk.savedAt)}</span>
+            </div>
+            <button ${bk.kind === 'profile' ? `data-restore-backup="${esc(bk.file)}"` : `data-restore-macro-backup="${esc(bk.file)}"`} class="mini-btn">Restore</button>
+          </div>`).join('')}
+      </div>
+
+      <div class="surf" style="border-radius:16px; padding:18px 20px; display:flex; flex-direction:column; gap:10px;">
+        <div style="display:flex; align-items:center; justify-content:space-between;">
+          <span style="font-size:var(--fs-section); font-weight:600;">Raw Profile Sector</span>
+          <button data-toggle-raw class="mini-btn">${s.showRaw ? 'Hide' : 'Show'}</button>
+        </div>
+        ${s.showRaw ? `<pre class="mono" style="font-size:11px; line-height:1.7; color:var(--t2); background:var(--bg-canvas); padding:14px; border-radius:11px; overflow-x:auto; margin:0;">${esc(formatRawHex(s.raw))}</pre>` : ''}
+      </div>
+    </div>`;
+}
+
+function render() {
+  const a = resolveAccent();
+  const r = document.documentElement.style;
+  r.setProperty('--a', a.c);
+  r.setProperty('--a-fg', a.fg);
+  r.setProperty('--a-soft', a.soft);
+  r.setProperty('--a-ring', a.ring);
+
+  const s = state;
+  let mainHtml = '';
+  if (s.loading) {
+    mainHtml = `<div class="empty-stage"><div style="font-size:var(--fs-section); color:var(--t2);">Connecting to mouse…</div></div>`;
+  } else if (!s.connected || !s.settings) {
+    mainHtml = `
+      <div class="empty-stage">
+        <h2 class="page-title">G502 HERO not connected</h2>
+        <div style="font-size:var(--fs-body); color:var(--t3); max-width:420px;">${esc(s.errorText || 'Plug in your mouse over USB and close Logitech G Hub.')}</div>
+        <button data-refresh class="mini-btn accent" style="padding:9px 18px;">Refresh Mouse</button>
+      </div>`;
+  } else if (s.tab === 'dpi') {
+    mainHtml = renderDpiMain();
+  } else if (s.tab === 'buttons') {
+    mainHtml = renderButtonsMain();
+  } else if (s.tab === 'lighting') {
+    mainHtml = renderLightingMain();
+  } else {
+    mainHtml = renderSettingsMain();
+  }
+
+  const hostBanner = s.connected && s.info?.mode === 'host'
+    ? `<div class="banner"><span>G Hub is controlling the mouse, so onboard profiles are inactive.</span><button data-use-onboard class="mini-btn accent">Use Onboard Memory</button></div>`
+    : '';
+
+  document.getElementById('mount').innerHTML = `
+    <div class="win">
+      <aside class="sidebar">
+        <div>
+          <div class="device-card">
+            <div class="device-row">
+              <div class="device-name">
+                <span class="status-dot ${s.loading ? 'wait' : s.connected ? '' : 'off'}"></span>
+                <span>${esc(s.info?.name?.replace(' (sample)', '') || 'G502 HERO')}${isPreview ? ' · Sample' : ''}</span>
+              </div>
+              <span class="save-status mono" style="color:${s.saveState === 'error' ? '#f87171' : s.saveState === 'saving' ? 'var(--a)' : 'var(--t3)'};">
+                ${s.saveState === 'saving' ? 'Saving…' : s.saveState === 'error' ? 'Error' : 'Saved'}
+              </span>
+            </div>
+            ${s.connected ? `
+              <div class="profile-seg" style="grid-template-columns:repeat(${s.writableSlots.length}, 1fr);">
+                ${s.writableSlots.map((addr, idx) => `
+                  <button class="profile-btn ${s.address === addr ? 'active' : ''}" data-profile="${addr}" title="Profile ${idx + 1} (Alt+${idx + 1})">
+                    ${profileLabel(idx + 1, s.writableSlots.length)}
+                  </button>
+                `).join('')}
+              </div>
+            ` : ''}
+          </div>
+
+          <nav class="nav">
+            ${[['dpi','Sensitivity'],['buttons','Buttons'],['lighting','Lighting']].map(([id, label]) => `
+              <button class="nav-btn ${s.tab === id ? 'active' : ''}" data-tab="${id}" ${s.connected ? '' : 'disabled'}>
+                <span class="nav-icon">${ICONS[id]}</span>
+                <span>${label}</span>
+              </button>`).join('')}
+          </nav>
+        </div>
+
+        <div class="sidebar-foot">
+          <button class="nav-btn ${s.tab === 'settings' ? 'active' : ''}" data-tab="settings">
+            <span class="nav-icon">${ICONS.settings}</span>
+            <span>Settings</span>
+          </button>
+        </div>
+      </aside>
+
+      ${s.connected && s.settings && s.tab === 'buttons' ? renderLeftLibrary() : ''}
+
+      <main class="main">
+        ${hostBanner}
+        ${mainHtml}
+        <div class="drop-toast ${s.toast ? 'show' : ''} ${s.toastUndo ? 'has-undo' : ''} ${s.toastErr ? 'err' : ''}">
+          <span>${esc(s.toast)}</span>
+          ${s.toastUndo ? `<button class="toast-undo-btn" data-toast-undo>Undo</button>` : ''}
+        </div>
+      </main>
+
+      ${s.ctxMenu ? `
+        <div class="ctx-menu" style="left:${s.ctxMenu.x}px; top:${s.ctxMenu.y}px;">
+          ${s.ctxMenu.type === 'macro' ? `
+            <button class="ctx-item" data-ctx-macro="edit">Edit Macro</button>
+            <button class="ctx-item" data-ctx-macro="duplicate">Duplicate</button>
+            <div class="ctx-sep"></div>
+            <button class="ctx-item danger" data-ctx-macro="delete">Delete Macro</button>
+          ` : s.ctxMenu.type === 'step' ? `
+            <button class="ctx-item" data-ctx-step="copy">Copy</button>
+            <button class="ctx-item" data-ctx-step="cut">Cut</button>
+            <button class="ctx-item" data-ctx-step="duplicate">Duplicate</button>
+            <div class="ctx-sep"></div>
+            <button class="ctx-item danger" data-ctx-step="delete">Delete</button>
+          ` : s.ctxMenu.type === 'dpi' ? `
+            <button class="ctx-item" data-ctx-dpi="default">Set as Default</button>
+            <button class="ctx-item" data-ctx-dpi="shift">Set as DPI Shift</button>
+            <div class="ctx-sep"></div>
+            <button class="ctx-item danger" data-ctx-dpi="remove" ${s.settings.dpiStages.length < 2 ? 'disabled' : ''}>Remove Stage</button>
+          ` : s.ctxMenu.type === 'profile' ? `
+            <button class="ctx-item" data-ctx-profile="switch">Switch to Profile ${s.ctxMenu.addr}</button>
+            ${s.ctxMenu.addr !== s.address ? `<button class="ctx-item" data-ctx-profile="overwrite">Copy Current → Profile ${s.ctxMenu.addr}</button>` : ''}
+          ` : s.ctxMenu.type === 'zone' ? `
+            <button class="ctx-item" data-ctx-zone="sync">Sync to Other Zone</button>
+            <button class="ctx-item danger" data-ctx-zone="off">Turn Off</button>
+          ` : `
+            <button class="ctx-item" data-ctx-action="copy"><span>Copy Bind</span><span class="mono" style="font-size:11px; color:var(--t3);">${esc(SLOT_META[s.ctxMenu.slot].short)}</span></button>
+            <button class="ctx-item" data-ctx-action="paste" ${s.copiedBind ? '' : 'disabled'}><span>Paste Bind</span></button>
+            <div class="ctx-sep"></div>
+            <button class="ctx-item" data-ctx-action="reset">Reset to Default</button>
+            ${s.settings.buttons[s.ctxMenu.slot].kind === 'disabled'
+              ? `<button class="ctx-item" data-ctx-action="enable">Enable Button</button>`
+              : `<button class="ctx-item danger" data-ctx-action="disable">Disable Button</button>`}
+          `}
+        </div>
+      ` : ''}
+
+      ${s.showShortcuts ? `
+        <div class="shortcut-backdrop" data-close-shortcuts>
+          <div class="shortcut-card" onclick="event.stopPropagation()">
+            <div style="display:flex; align-items:center; justify-content:space-between;">
+              <span style="font-size:var(--fs-section); font-weight:700;">Keyboard Shortcuts</span>
+              <button class="mini-btn" data-close-shortcuts>Esc</button>
+            </div>
+            <div style="display:flex; flex-direction:column; gap:10px;">
+              ${[
+                ['Cycle Tabs', 'Ctrl + Tab / Ctrl + [ ]'],
+                ['Switch Profile', 'Alt + 1 – 5'],
+                ['Search Keys / System', 'Alt + D  or  Ctrl + K  or  /'],
+                ['New Macro (Macros tab)', 'Ctrl + N'],
+                ['Undo / Redo', 'Ctrl + Z  /  Ctrl + Y'],
+                ['Nudge DPI (±50 / ±200)', '← / →  (hold Shift)'],
+                ['Macro: Rename / Save', 'Ctrl + D (or F2)  /  Ctrl + S'],
+                ['Macro: Select All / Copy / Cut / Paste', 'Ctrl + A / C / X / V'],
+                ['Delete Selected / Disable Button', 'Delete'],
+                ['Deselect / Close Overlay', 'Esc'],
+              ].map(([lbl, keys]) => `
+                <div class="shortcut-row">
+                  <span>${lbl}</span>
+                  <span class="kbd-chip mono">${keys}</span>
+                </div>`).join('')}
+            </div>
+          </div>
+        </div>
+      ` : ''}
+    </div>`;
+
+  requestAnimationFrame(() => {
+    updateConnectors();
+    if (state.macroStudio?.recording) {
+      const stg = document.querySelector('.ghub-timeline-stage');
+      if (stg) stg.scrollTop = stg.scrollHeight;
+    }
+  });
+}
+
+/* ---- Macro Studio Helpers ---- */
+function openMacroEditor(m, isNew = false) {
+  const draft = clone(m);
+  const meta = clone(macroMetaFor(m.id ?? 'new'));
+  state.macroStudio = {
+    phase: isNew ? 'pick-type' : 'edit',
+    isNew,
+    initialName: draft.name,
+    draft,
+    meta,
+    recording: false,
+    addMenuOpen: isNew,
+    colorPopOpen: false,
+    confirmDelete: false,
+    selectedSteps: [],
+    lastSelectedStep: null,
+    lastRecTime: 0,
+    fullSnapshot: JSON.stringify({ draft, meta }),
+  };
+  render();
+  if (isNew) {
+    const ni = document.getElementById('macro-name');
+    if (ni) { ni.focus(); ni.select(); }
   }
 }
 
-// ---------- Loading ----------
+async function saveCurrentMacro() {
+  const ms = state.macroStudio;
+  if (!ms) return;
+  const m = ms.draft;
+  if (!m.name || !m.name.trim()) m.name = ms.initialName || `Macro ${state.macros.length + 1}`;
+  else m.name = m.name.trim();
 
-async function refresh() {
-  setDevice('wait', 'Looking for the mouse…');
-  let info;
-  try {
-    info = await api.mouseInfo();
-  } catch (err) {
-    state.info = null;
-    state.address = null;
-    state.original = null;
-    state.edited = null;
-    state.raw = [];
-    state.readOnly = false;
-    $('device-name').textContent = 'G502 HERO';
-    $('host-notice').hidden = true;
-    setDevice('off', 'Not connected');
-    showEmpty('Plug in your G502 HERO', String(err));
-    renderTopbar();
+  // If Standard Delays is enabled, normalize delays between events on save
+  const toSave = clone(m);
+  if (ms.meta.useStdDelay) {
+    const std = Math.max(1, Number(ms.meta.stdDelayMs) || 50);
+    toSave.steps = toSave.steps.map(st => (st.kind === 'delay' ? { kind: 'delay', ms: std } : st));
+  }
+  const problems = macroProblems(toSave);
+  if (problems.length) {
+    showToast(problems[0], { err: true });
     return;
   }
-  state.info = info;
-  const meta = [info.firmware && `FW ${info.firmware}`, `HID++ ${info.protocol}`].filter(Boolean).join(' · ');
-  setDevice('on', meta);
-  $('device-name').textContent = info.name || 'G502 HERO';
-  $('host-notice').hidden = info.mode !== 'host';
+  try {
+    const saved = await api.saveMacro(toSave);
+    setMacroMetaFor(saved.id, ms.meta);
+    state.macros = await api.listMacros();
+    state.macroBackups = await api.listMacroBackups().catch(() => state.macroBackups);
+    state.macroStudio = null;
+    SFX.bind();
+    showToast(`Saved macro "${saved.name}"`);
+  } catch (err) {
+    showToast(err?.message || String(err), { err: true });
+  }
+}
 
-  const readable = info.slots.filter(s => s.enabled);
-  const keep = readable.find(s => s.address === state.address);
-  const current = readable.find(s => s.address === info.currentProfile);
-  const pick = keep || current || readable[0];
-  renderTopbar();
-  await loadBackups();
-  if (!pick) {
-    showEmpty('No profiles on the mouse', 'Set the mouse up once in Logitech G Hub so it has a profile to edit.');
+async function deleteMacroById(id) {
+  const target = state.macros.find(x => x.id === id);
+  try {
+    await api.deleteMacro(id);
+    state.macros = await api.listMacros();
+    state.macroBackups = await api.listMacroBackups().catch(() => state.macroBackups);
+    if (state.macroStudio?.draft?.id === id) state.macroStudio = null;
+    SFX.del();
+    const latestBackup = state.macroBackups.find(b => b.sector === id);
+    showToast(
+      target ? `Deleted "${target.name}"` : 'Macro deleted',
+      {
+        undoFn: latestBackup ? async () => {
+          try {
+            await api.restoreMacroBackup(latestBackup.file);
+            state.macros = await api.listMacros();
+            state.macroBackups = await api.listMacroBackups().catch(() => state.macroBackups);
+            showToast(`Restored "${target?.name || 'macro'}"`);
+          } catch (e) {
+            showToast(e?.message || String(e), { err: true });
+          }
+        } : null,
+      },
+    );
+  } catch (err) {
+    showToast(err?.message || String(err), { err: true });
+  }
+}
+
+/* ---- Event Listeners ---- */
+let lastHoverEl = null;
+document.addEventListener('pointerdown', () => getAudio(), { passive: true });
+document.addEventListener('mouseover', e => {
+  const interactive = e.target.closest('.nav-btn, .lib-tab, .slot-card, .profile-btn, .mini-btn, .ghub-foot-btn, .macro-type-tile, .ghub-plus-btn, .ghub-menu-pill');
+  if (interactive && interactive !== lastHoverEl && !interactive.disabled) {
+    lastHoverEl = interactive;
+    SFX.hover();
+  } else if (!interactive) {
+    lastHoverEl = null;
+  }
+
+  const h = e.target.closest('[data-hover-slot]');
+  const next = h ? Number(h.dataset.hoverSlot) : null;
+  if (next !== state.hoverSlot) {
+    state.hoverSlot = next;
+    document.querySelectorAll('.slot-card').forEach(el => {
+      el.classList.toggle('hovered', Number(el.dataset.slot) === next);
+    });
+    updateConnectors();
+  }
+});
+window.addEventListener('resize', updateConnectors);
+
+/* DPI pin & lighting slider pointer drag */
+let draggingDpiIdx = null;
+document.addEventListener('pointerdown', e => {
+  if (e.target.matches('[data-lrate], [data-lbright]')) pushHistory();
+  const pin = e.target.closest('[data-stage]');
+  if (pin && state.settings) {
+    pushHistory();
+    draggingDpiIdx = Number(pin.dataset.stage);
+    state.selectedStage = draggingDpiIdx;
+    render();
+  }
+});
+document.addEventListener('pointermove', e => {
+  if (draggingDpiIdx === null || !state.settings) return;
+  const track = document.querySelector('[data-track]');
+  if (!track) return;
+  const rect = track.getBoundingClientRect();
+  const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+  const dpi = snapDpi(Math.exp(LOG_MIN + pct * (LOG_MAX - LOG_MIN)));
+  if (state.settings.dpiStages[draggingDpiIdx] !== dpi) {
+    state.settings.dpiStages[draggingDpiIdx] = dpi;
+    SFX.tick();
+    render();
+  }
+});
+document.addEventListener('pointerup', () => {
+  if (draggingDpiIdx !== null) {
+    draggingDpiIdx = null;
+    scheduleAutoSave();
+  }
+});
+
+/* HTML5 Drag & Drop */
+document.addEventListener('dragstart', e => {
+  const slotSrc = e.target.closest('[data-drag-slot]');
+  if (slotSrc) {
+    const fromSlot = Number(slotSrc.dataset.dragSlot);
+    state.dragPayload = { swapFrom: fromSlot };
+    e.dataTransfer.setData('text/plain', 'swap:' + fromSlot);
+    e.dataTransfer.effectAllowed = 'move';
+    slotSrc.classList.add('dragging');
+    setTimeout(() => document.querySelectorAll('[data-drop-slot]').forEach(el => el.classList.add('drag-ready')), 0);
     return;
   }
-  await loadProfile(pick.address);
-}
-
-async function loadProfile(address) {
-  const view = await api.readProfile(address);
-  const slot = state.info.slots.find(s => s.address === address);
-  state.address = address;
-  state.original = view.settings;
-  state.edited = clone(view.settings);
-  state.raw = view.raw || [];
-  state.readOnly = !slot?.writable || !view.crcOk;
-  state.selectedStage = Math.min(view.settings.defaultStage, Math.max(0, view.settings.dpiStages.length - 1));
-  state.selectedButton = Math.min(state.selectedButton, buttonCount() - 1);
-  $('readonly-notice').textContent = !slot?.writable
-    ? 'This is a factory profile. You can inspect it, but it can’t be changed.'
-    : 'This profile fails its checksum on the mouse, so it isn’t safe to edit. Restore a backup or set it up again in G Hub.';
-  renderTopbar();
-  renderWorkspace();
-}
-
-async function loadBackups() {
-  const list = await api.listBackups();
-  $('backups-empty').hidden = list.length > 0;
-  $('backups-count').hidden = list.length === 0;
-  $('backups-count').textContent = String(list.length);
-  $('backup-list').replaceChildren(...list.slice(0, 20).map(b => {
-    const when = new Date(b.savedAt * 1000).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
-    const btn = el('button', { type: 'button', className: 'btn small', textContent: 'Restore' });
-    btn.addEventListener('click', () => { $('backups-dlg').close(); restoreBackup(b); });
-    return el(
-      'li',
-      { className: 'backup-item' },
-      el('div', { className: 'backup-meta' }, el('strong', { textContent: profileName(b.address) }), el('span', { textContent: when })),
-      btn,
-    );
-  }));
-}
-
-function setDevice(kind, metaText) {
-  $('device-dot').dataset.state = kind;
-  $('device-meta').textContent = metaText;
-}
-
-function showEmpty(title, text) {
-  $('empty-h').textContent = title;
-  $('empty-p').textContent = text;
-  $('empty-state').hidden = false;
-  $('editor').hidden = true;
-  $('savebar').hidden = true;
-  $('readonly-notice').hidden = true;
-}
-
-// ---------- Topbar ----------
-
-function renderTopbar() {
-  const slots = state.info?.slots ?? [];
-  $('profile-list').replaceChildren(...slots.map(s => {
-    const isActive = s.enabled && s.address === state.info.currentProfile;
-    const tag = !s.enabled ? 'off' : !s.writable ? 'factory' : isActive ? 'active' : '';
-    const btn = el('button', { type: 'button', className: 'profile-btn', disabled: !s.enabled },
-      el('span', { textContent: profileName(s.address) }), el('small', { textContent: tag }));
-    btn.setAttribute('aria-current', String(s.address === state.address));
-    btn.dataset.active = String(isActive);
-    btn.addEventListener('click', () => switchProfile(s.address));
-    return el('li', {}, btn);
-  }));
-  const canActivate = state.info?.mode === 'onboard' && state.address != null && state.address !== state.info.currentProfile;
-  $('btn-activate').hidden = !canActivate;
-}
-
-async function switchProfile(address) {
-  if (state.busy || address === state.address) return;
-  if (dirty() && !(await ask({ title: 'Discard your changes?', note: 'They haven’t been saved to the mouse.', ok: 'Discard changes' }))) return;
-  busy(() => loadProfile(address));
-}
-
-// ---------- Workspace Router ----------
-
-function renderWorkspace() {
-  $('empty-state').hidden = true;
-  $('editor').hidden = false;
-  $('readonly-notice').hidden = !state.readOnly;
-  $('tab-raw').hidden = state.raw.length === 0;
-  if (state.tab === 'raw' && state.raw.length === 0) state.tab = 'dpi';
-
-  for (const btn of document.querySelectorAll('.rail-tab')) {
-    btn.setAttribute('aria-selected', String(btn.dataset.tab === state.tab));
-  }
-  for (const name of ['dpi', 'buttons', 'lighting', 'raw']) {
-    $(`panel-${name}`).hidden = state.tab !== name;
-    $(`view-${name}`).hidden = state.tab !== name;
-  }
-
-  if (state.tab === 'dpi') renderDpiView();
-  else if (state.tab === 'buttons') renderButtonsView();
-  else if (state.tab === 'lighting') renderLightingView();
-  else if (state.tab === 'raw') renderRaw();
-
-  renderSaveBar();
-}
-
-// ---------- TAB 1: DPI (Sensitivity) ----------
-
-const LOG_MIN = Math.log(DPI.min);
-const LOG_MAX = Math.log(DPI.max);
-const dpiToPct = dpi => ((Math.log(Math.min(DPI.max, Math.max(DPI.min, dpi))) - LOG_MIN) / (LOG_MAX - LOG_MIN)) * 100;
-const pctToDpi = pct => snapDpi(Math.exp(LOG_MIN + (Math.min(100, Math.max(0, pct)) / 100) * (LOG_MAX - LOG_MIN)));
-
-function renderDpiInspector() {
-  const s = state.edited;
-  if (state.selectedStage >= s.dpiStages.length) state.selectedStage = s.dpiStages.length - 1;
-  const idx = state.selectedStage;
-  const dpi = s.dpiStages[idx];
-  const ro = state.readOnly;
-
-  // Selected stage inspector card
-  const del = el('button', { type: 'button', className: 'icon-btn danger', innerHTML: TRASH, disabled: ro || s.dpiStages.length < 2 });
-  del.setAttribute('aria-label', `Remove stage ${idx + 1}`);
-  del.addEventListener('click', () => removeStage(idx));
-
-  const input = el('input', { type: 'number', className: 'sel-dpi-input', min: DPI.min, max: DPI.max, step: DPI.step, value: dpi, disabled: ro });
-  input.setAttribute('aria-label', `Stage ${idx + 1} DPI`);
-  input.addEventListener('input', () => {
-    if (input.value === '') return;
-    s.dpiStages[idx] = snapDpi(input.value);
-    renderDpiHeroAndTrack();
-    renderSaveBar();
-  });
-  input.addEventListener('change', () => {
-    s.dpiStages[idx] = snapDpi(input.value);
-    renderDpiView();
-    renderSaveBar();
-  });
-
-  const nudges = [-200, -50, 50, 200].map(delta => {
-    const b = el('button', {
-      type: 'button',
-      className: 'nudge-btn',
-      textContent: delta > 0 ? `+${delta}` : `${delta}`,
-      disabled: ro || (delta < 0 ? dpi <= DPI.min : dpi >= DPI.max),
-    });
-    b.addEventListener('click', () => { s.dpiStages[idx] = snapDpi(dpi + delta); renderDpiView(); renderSaveBar(); });
-    return b;
-  });
-
-  const defBtn = el('button', { type: 'button', className: 'role-chip', textContent: 'Default DPI', disabled: ro });
-  defBtn.dataset.role = 'default';
-  defBtn.setAttribute('aria-pressed', String(idx === s.defaultStage));
-  defBtn.addEventListener('click', () => { s.defaultStage = idx; renderDpiView(); renderSaveBar(); });
-
-  const shiftBtn = el('button', { type: 'button', className: 'role-chip', textContent: 'DPI Shift (Sniper)', disabled: ro });
-  shiftBtn.dataset.role = 'shift';
-  shiftBtn.setAttribute('aria-pressed', String(idx === s.shiftStage));
-  shiftBtn.addEventListener('click', () => { s.shiftStage = idx; renderDpiView(); renderSaveBar(); });
-
-  $('selected-stage-card').replaceChildren(
-    el('div', { className: 'sel-dpi-top' }, el('span', { textContent: `STAGE ${idx + 1} OF ${s.dpiStages.length}` }), del),
-    el('div', { className: 'sel-dpi-row' }, input, el('span', { className: 'sel-dpi-unit', textContent: 'DPI' })),
-    el('div', { className: 'nudge-row' }, ...nudges),
-    el('div', { className: 'role-row' }, defBtn, shiftBtn),
-  );
-
-  // Stage list
-  $('btn-add-stage').disabled = ro || s.dpiStages.length >= 5;
-  $('stage-list').replaceChildren(...s.dpiStages.map((v, i) => {
-    const tags = el('span', { className: 'stage-row-tags' });
-    if (i === s.defaultStage) tags.append(el('span', { className: 'mini-tag default', textContent: 'Default' }));
-    if (i === s.shiftStage) tags.append(el('span', { className: 'mini-tag shift', textContent: 'Shift' }));
-    const row = el(
-      'button',
-      { type: 'button', className: 'stage-row' },
-      el('span', { className: 'stage-row-val', textContent: `${v} DPI` }),
-      tags,
-    );
-    row.setAttribute('aria-current', String(i === idx));
-    row.addEventListener('click', () => { state.selectedStage = i; renderDpiView(); });
-    return el('li', {}, row);
-  }));
-
-  // Polling rate
-  $('rate-seg').replaceChildren(...RATES.map(hz => {
-    const b = el('button', { type: 'button', className: 'rate-btn', disabled: ro }, el('strong', { textContent: `${hz}` }), el('small', { textContent: `${1000 / hz} ms` }));
-    b.setAttribute('role', 'radio');
-    b.setAttribute('aria-checked', String(s.reportRateHz === hz));
-    b.addEventListener('click', () => { s.reportRateHz = hz; renderDpiView(); renderSaveBar(); });
-    return b;
-  }));
-}
-
-function renderDpiHeroReadout() {
-  const s = state.edited;
-  const idx = state.selectedStage;
-  const dpi = s.dpiStages[idx];
-  const litBars = Math.min(3, Math.max(1, Math.ceil(((idx + 1) / s.dpiStages.length) * 3)));
-  $('mouse-dpi-figure').innerHTML = g502Svg({ dpiLit: litBars });
-  $('hero-dpi-readout').textContent = `${dpi} DPI`;
-  const roles = [
-    `Stage ${idx + 1}`,
-    idx === s.defaultStage && 'Default',
-    idx === s.shiftStage && 'DPI Shift',
-    s.reportRateHz && `${s.reportRateHz} Hz (${1000 / s.reportRateHz} ms)`,
-  ].filter(Boolean);
-  $('hero-dpi-meta').textContent = roles.join(' · ');
-}
-
-function renderDpiView() {
-  renderDpiInspector();
-  renderDpiHeroAndTrack();
-}
-
-function renderDpiHeroAndTrack() {
-  const s = state.edited;
-  const idx = state.selectedStage;
-  renderDpiHeroReadout();
-
-  const ticks = $('dpi-track-ticks');
-  if (!ticks.childElementCount) {
-    ticks.replaceChildren(...[100, 400, 800, 1600, 3200, 6400, 12800, 25600].map(v => {
-      const t = el('span', { textContent: v.toLocaleString('en-US') });
-      t.style.left = `${dpiToPct(v)}%`;
-      return t;
-    }));
-  }
-
-  const track = $('dpi-track');
-  track.replaceChildren(...s.dpiStages.map((v, i) => {
-    const pin = el(
-      'button',
-      { type: 'button', className: 'dpi-pin' },
-      el('span', { className: 'dpi-pin-label', textContent: String(v) }),
-      el('span', { className: 'dpi-pin-diamond' }),
-    );
-    pin.style.left = `${dpiToPct(v)}%`;
-    pin.dataset.default = String(i === s.defaultStage);
-    pin.dataset.shift = String(i === s.shiftStage);
-    pin.dataset.selected = String(i === idx);
-    pin.setAttribute('aria-label', `Stage ${i + 1}: ${v} DPI`);
-
-    // Keyboard: arrows move 50 DPI (Shift: 200), Home/End jump to the ends.
-    pin.addEventListener('keydown', e => {
-      const step = e.shiftKey ? 200 : DPI.step;
-      const moves = { ArrowLeft: -step, ArrowDown: -step, ArrowRight: step, ArrowUp: step };
-      let next;
-      if (e.key in moves) next = snapDpi(s.dpiStages[i] + moves[e.key]);
-      else if (e.key === 'Home') next = DPI.min;
-      else if (e.key === 'End') next = DPI.max;
-      else return;
-      e.preventDefault();
-      state.selectedStage = i;
-      if (!state.readOnly) s.dpiStages[i] = next;
-      renderDpiView();
-      renderSaveBar();
-      $('dpi-track').children[i]?.focus();
-    });
-    pin.addEventListener('click', () => {
-      if (state.selectedStage === i) return;
-      state.selectedStage = i;
-      renderDpiView();
-      $('dpi-track').children[i]?.focus();
-    });
-
-    pin.addEventListener('pointerdown', e => {
-      const changedSelection = state.selectedStage !== i;
-      state.selectedStage = i;
-      if (state.readOnly) { renderDpiView(); return; }
-      if (changedSelection) {
-        for (const p of track.children) p.dataset.selected = String(p === pin);
-        renderDpiInspector();
-        renderDpiHeroReadout();
-      }
-      pin.setPointerCapture(e.pointerId);
-      const rect = track.getBoundingClientRect();
-      const move = ev => {
-        const pct = ((ev.clientX - rect.left) / rect.width) * 100;
-        const next = pctToDpi(pct);
-        if (next !== s.dpiStages[i]) {
-          s.dpiStages[i] = next;
-          pin.style.left = `${dpiToPct(next)}%`;
-          pin.querySelector('.dpi-pin-label').textContent = String(next);
-          $('hero-dpi-readout').textContent = `${next} DPI`;
-          const inp = $('selected-stage-card').querySelector('input[type="number"]');
-          if (inp) inp.value = String(next);
-          renderSaveBar();
-        }
-      };
-      const up = () => {
-        pin.removeEventListener('pointermove', move);
-        pin.removeEventListener('pointerup', up);
-        pin.removeEventListener('pointercancel', up);
-        renderDpiView();
-      };
-      pin.addEventListener('pointermove', move);
-      pin.addEventListener('pointerup', up);
-      pin.addEventListener('pointercancel', up);
-    });
-    return pin;
-  }));
-}
-
-function removeStage(i) {
-  const s = state.edited;
-  s.dpiStages.splice(i, 1);
-  const fix = idx => (idx > i ? idx - 1 : Math.min(idx, s.dpiStages.length - 1));
-  s.defaultStage = fix(s.defaultStage);
-  s.shiftStage = fix(s.shiftStage);
-  state.selectedStage = Math.min(state.selectedStage, s.dpiStages.length - 1);
-  renderDpiView();
-  renderSaveBar();
-}
-
-// ---------- TAB 2: Assignments (Buttons) ----------
-
-const ACTION_GROUPS = [
-  ['mouse', 'Mouse', Object.entries(MOUSE_BUTTONS).map(([n, label]) => ({ label, binding: { kind: 'mouse', button: Number(n) } }))],
-  ['dpi', 'DPI', [3, 4, 5, 7, 6].map(a => ({ label: SPECIALS[a], binding: { kind: 'special', action: a } }))],
-  ['scroll', 'Scroll', [1, 2].map(a => ({ label: SPECIALS[a], binding: { kind: 'special', action: a } }))],
-  ['profile', 'Profiles & G-Shift', [8, 9, 10, 11].map(a => ({ label: SPECIALS[a], binding: { kind: 'special', action: a } }))],
-  ['media', 'Media', Object.entries(MEDIA).map(([u, label]) => ({ label, binding: { kind: 'media', usage: Number(u) } }))],
-];
-
-function renderButtonsView() {
-  const list = state.edited[state.layer];
-  const orig = state.original[state.layer];
-  const count = buttonCount();
-  const idx = Math.min(state.selectedButton, count - 1);
-  const cur = list[idx];
-  const changed = !equal(orig[idx], cur);
-  const ro = state.readOnly;
-
-  // Layer tabs
-  const normalDiff = state.edited.buttons.slice(0, count).filter((b, i) => !equal(b, state.original.buttons[i])).length;
-  const gshiftDiff = state.edited.gshiftButtons.slice(0, count).filter((b, i) => !equal(b, state.original.gshiftButtons[i])).length;
-  $('tab-normal').textContent = normalDiff ? `Normal (${normalDiff})` : 'Normal';
-  $('tab-gshift').textContent = gshiftDiff ? `G-Shift (${gshiftDiff})` : 'G-Shift';
-  $('tab-normal').setAttribute('aria-selected', String(state.layer === 'buttons'));
-  $('tab-gshift').setAttribute('aria-selected', String(state.layer === 'gshiftButtons'));
-
-  // Selected button card
-  const head = el('div', { className: 'sel-btn-head' }, el('span', { className: 'sel-btn-slot', textContent: `${slotName(idx)} · ${state.layer === 'buttons' ? 'Normal' : 'G-Shift'}` }));
-  if (changed && !ro) {
-    const rev = el('button', { type: 'button', className: 'icon-btn', innerHTML: UNDO, title: 'Undo this button' });
-    rev.addEventListener('click', () => { list[idx] = clone(orig[idx]); renderButtonsView(); renderSaveBar(); });
-    head.append(rev);
-  }
-  $('selected-button-card').replaceChildren(
-    head,
-    el('div', { className: 'sel-btn-val', textContent: bindingLabel(cur) }),
-  );
-
-  $('btn-assign-keys').disabled = ro;
-  $('btn-disable-button').disabled = ro || cur.kind === 'disabled';
-
-  // Category pills
-  const cats = [['all', 'All'], ...ACTION_GROUPS.map(([id, label]) => [id, label])];
-  $('action-cats').replaceChildren(...cats.map(([id, label]) => {
-    const b = el('button', { type: 'button', className: 'cat-pill', textContent: label });
-    b.setAttribute('role', 'tab');
-    b.setAttribute('aria-selected', String(state.actionCat === id));
-    b.addEventListener('click', () => { state.actionCat = id; renderButtonsView(); });
-    return b;
-  }));
-
-  // Filtered action list
-  const q = state.actionQuery.trim().toLowerCase();
-  const items = [];
-  for (const [gid, glabel, actions] of ACTION_GROUPS) {
-    if (state.actionCat !== 'all' && state.actionCat !== gid) continue;
-    for (const a of actions) {
-      if (q && !a.label.toLowerCase().includes(q) && !glabel.toLowerCase().includes(q)) continue;
-      const active = equal(cur, a.binding);
-      const btn = el(
-        'button',
-        { type: 'button', className: 'action-item', disabled: ro },
-        el('span', { textContent: a.label }),
-        el('small', { textContent: glabel }),
-      );
-      btn.setAttribute('aria-current', String(active));
-      btn.addEventListener('click', () => { list[idx] = clone(a.binding); renderButtonsView(); renderSaveBar(); });
-      items.push(el('li', {}, btn));
-    }
-  }
-  $('action-list').replaceChildren(...items);
-
-  // Mouse schematic + left/right callout columns
-  $('mouse-buttons-figure').innerHTML = g502Svg({ highlightSlot: idx });
-  const leftSlots = [0, 3, 4, 5, 6, 7].filter(i => i < count);
-  const rightSlots = [1, 2, 8, 9, 10, 11, 12, 13, 14, 15].filter(i => i < count);
-
-  const makeCallout = i => {
-    const b = list[i];
-    const isChanged = !equal(orig[i], b);
-    const btn = el(
-      'button',
-      { type: 'button', className: 'callout-btn' },
-      el('div', {}, el('span', { className: 'callout-slot', textContent: slotName(i) }), el('span', { className: 'callout-action', textContent: bindingLabel(b) })),
-      el('span', { className: 'callout-idx', textContent: String(i + 1).padStart(2, '0') }),
-    );
-    btn.setAttribute('aria-current', String(i === idx));
-    btn.dataset.changed = String(isChanged);
-    btn.addEventListener('click', () => { state.selectedButton = i; renderButtonsView(); });
-    return el('li', {}, btn);
-  };
-
-  $('callouts-left').replaceChildren(...leftSlots.map(makeCallout));
-  $('callouts-right').replaceChildren(...rightSlots.map(makeCallout));
-}
-
-// ---------- TAB 3: LIGHTSYNC (Lighting) ----------
-
-const EFFECTS = [['off', 'Off'], ['fixed', 'Fixed'], ['breathing', 'Breathing'], ['cycle', 'Colour cycle']];
-
-function defaultsFor(kind, prev) {
-  const color = prev.color ?? [0, 184, 252];
-  if (kind === 'fixed') return { kind, color };
-  if (kind === 'breathing') return { kind, color, periodMs: prev.periodMs ?? 4000, brightness: prev.brightness ?? 100 };
-  if (kind === 'cycle') return { kind, periodMs: prev.periodMs ?? 10000, brightness: prev.brightness ?? 100 };
-  return { kind: 'off' };
-}
-
-function renderLightingView() {
-  const zones = state.edited.lighting;
-  const zIdx = Math.min(state.selectedZone, zones.length - 1);
-  const z = zones[zIdx];
-  const orig = state.original.lighting[zIdx];
-  const ro = state.readOnly;
-
-  $('btn-sync-zones').hidden = ro || zones.length < 2 || equal(zones[0], zones[1]);
-
-  // Zone tabs in inspector
-  $('zone-tabs').replaceChildren(...zones.map((zn, i) => {
-    const dot = el('span', { className: 'zone-dot' });
-    if (zn.kind === 'cycle') dot.innerHTML = CYCLE_SVG;
-    else dot.style.background = zn.color ? rgbToHex(zn.color) : 'transparent';
-    const b = el(
-      'button',
-      { type: 'button', className: 'zone-tab' },
-      el('div', {}, el('span', { className: 'zone-tab-name', textContent: `Zone ${i + 1}` }), el('span', { className: 'zone-tab-sub', textContent: zn.kind === 'fixed' ? rgbToHex(zn.color) : zn.kind })),
-      dot,
-    );
-    b.setAttribute('role', 'tab');
-    b.setAttribute('aria-selected', String(i === zIdx));
-    b.addEventListener('click', () => { state.selectedZone = i; renderLightingView(); });
-    return b;
-  }));
-
-  // Zone controls
-  const card = el('div', { className: 'inspector-card' });
-  const choices = [...EFFECTS];
-  if (orig.kind === 'raw') choices.push(['raw', 'Keep as is']);
-  const effGrid = el('div', { className: 'effect-grid', role: 'radiogroup', 'aria-label': `Zone ${zIdx + 1} effect` }, ...choices.map(([kind, label]) => {
-    const b = el('button', { type: 'button', className: 'effect-btn', textContent: label, disabled: ro });
-    b.setAttribute('role', 'radio');
-    b.setAttribute('aria-checked', String(z.kind === kind));
-    b.addEventListener('click', () => {
-      zones[zIdx] = kind === 'raw' ? clone(orig) : z.kind === kind ? z : defaultsFor(kind, z);
-      renderLightingView();
-      renderSaveBar();
-    });
-    return b;
-  }));
-  card.append(el('h2', { textContent: 'Effect' }), effGrid);
-
-  if (z.kind === 'raw') {
-    card.append(el('p', { className: 'hint', textContent: 'An effect this app doesn’t decode. It stays byte-for-byte intact unless you choose another effect.' }));
-  }
-
-  if (z.color) {
-    const currentHex = rgbToHex(z.color);
-    const pick = el('input', { type: 'color', value: currentHex.toLowerCase(), disabled: ro });
-    pick.setAttribute('aria-label', `Zone ${zIdx + 1} colour`);
-    const hexInput = el('input', { type: 'text', className: 'hex-input', value: currentHex, maxLength: 7, spellcheck: false, disabled: ro });
-    hexInput.setAttribute('aria-label', `Zone ${zIdx + 1} hex colour`);
-
-    pick.addEventListener('input', () => {
-      z.color = hexToRgb(pick.value);
-      hexInput.value = pick.value.toUpperCase();
-      renderLightingHero();
-      renderSaveBar();
-    });
-    pick.addEventListener('change', () => { renderLightingView(); renderSaveBar(); });
-    hexInput.addEventListener('change', () => {
-      const cleaned = hexInput.value.trim().replace(/^#?/, '#');
-      if (/^#[0-9A-Fa-f]{6}$/.test(cleaned)) { z.color = hexToRgb(cleaned); renderLightingView(); renderSaveBar(); }
-      else hexInput.value = rgbToHex(z.color);
-    });
-
-    const palette = el('div', { className: 'palette' }, ...QUICK_COLORS.map(([name, hex]) => {
-      const dot = el('button', { type: 'button', className: 'palette-dot', title: `${name} (${hex})`, disabled: ro });
-      dot.style.background = hex;
-      dot.setAttribute('aria-label', name);
-      dot.setAttribute('aria-pressed', String(currentHex === hex));
-      dot.addEventListener('click', () => { z.color = hexToRgb(hex); renderLightingView(); renderSaveBar(); });
-      return dot;
-    }));
-
-    card.append(el('h2', { textContent: 'Colour' }), el('div', { className: 'color-row' }, pick, hexInput), palette);
-  }
-
-  if ('brightness' in z) {
-    card.append(
-      slider('Brightness', 1, 100, 1, z.brightness, v => `${v}%`, v => { z.brightness = v; renderLightingHero(); }, ro),
-      slider('Rate (one cycle)', 1, 20, 1, Math.round(z.periodMs / 1000), v => `${v} s`, v => { z.periodMs = v * 1000; renderLightingHero(); }, ro),
-    );
-  }
-  $('zone-controls').replaceChildren(card);
-  renderLightingHero();
-}
-
-function renderLightingHero() {
-  const zones = state.edited.lighting;
-  const fig = $('mouse-lighting-figure');
-  if (!fig.querySelector('svg')) {
-    fig.innerHTML = g502Svg({ lighting: zones });
-    for (const node of fig.querySelectorAll('[data-zone]')) {
-      node.addEventListener('click', () => {
-        state.selectedZone = Number(node.dataset.zone);
-        renderLightingView();
-      });
-    }
-  }
-  for (const node of fig.querySelectorAll('[data-zone]')) {
-    const zn = zones[Number(node.dataset.zone)];
-    if (!zn) continue;
-    const fill = zn.kind === 'off' ? '#232730'
-      : zn.kind === 'fixed' || zn.kind === 'breathing' ? rgbToHex(zn.color)
-      : zn.kind === 'cycle' ? '#00b8fc'
-      : 'var(--accent)';
-    node.setAttribute('fill', fill);
-    node.classList.toggle('breathing', zn.kind === 'breathing');
-    node.classList.toggle('cycling', zn.kind === 'cycle');
-    if (zn.kind === 'breathing') {
-      node.style.setProperty('--breath-dur', `${zn.periodMs / 1000}s`);
-      node.style.setProperty('--rgb-max', String(Math.max(0.25, zn.brightness / 100)));
-      node.style.removeProperty('--cycle-dur');
-    } else if (zn.kind === 'cycle') {
-      node.style.setProperty('--cycle-dur', `${zn.periodMs / 1000}s`);
-      node.style.removeProperty('--breath-dur');
-      node.style.removeProperty('--rgb-max');
-    } else {
-      node.style.removeProperty('--breath-dur');
-      node.style.removeProperty('--rgb-max');
-      node.style.removeProperty('--cycle-dur');
-    }
-  }
-  $('lighting-legend').replaceChildren(...zones.map((zn, i) => {
-    const dot = el('span', { className: 'zone-dot' });
-    if (zn.kind === 'cycle') dot.innerHTML = CYCLE_SVG;
-    else dot.style.background = zn.color ? rgbToHex(zn.color) : 'transparent';
-    const pill = el('button', { type: 'button', className: 'light-pill' }, dot, el('span', { textContent: `Zone ${i + 1}: ${lightingLabel(zn)}` }));
-    pill.setAttribute('aria-selected', String(i === state.selectedZone));
-    pill.addEventListener('click', () => { state.selectedZone = i; renderLightingView(); });
-    return pill;
-  }));
-}
-
-function slider(label, min, max, step, value, fmt, set, disabled) {
-  const out = el('span', { className: 'value', textContent: fmt(value) });
-  const input = el('input', { type: 'range', min, max, step, value, disabled });
-  input.setAttribute('aria-label', label);
-  input.addEventListener('input', () => { set(Number(input.value)); out.textContent = fmt(Number(input.value)); renderSaveBar(); });
-  input.addEventListener('change', () => { renderLightingView(); renderSaveBar(); });
-  return el('label', { className: 'field' }, el('span', {}, label, out), input);
-}
-
-// ---------- TAB 4: Raw Bytes ----------
-
-function renderRaw() {
-  const raw = state.raw;
-  const lines = [];
-  for (let o = 0; o < raw.length; o += 16) {
-    const hex = raw.slice(o, o + 16).map(b => b.toString(16).toUpperCase().padStart(2, '0')).join(' ');
-    lines.push(`${o.toString(16).toUpperCase().padStart(2, '0')}  ${hex}`);
-  }
-  $('raw-bytes').textContent = lines.join('\n');
-}
-
-// ---------- Keycap Modal ----------
-
-const KEY_CHOICES = Object.entries(USAGE_NAME)
-  .map(([usage, label]) => [Number(usage), label])
-  .sort((a, b) => a[1].localeCompare(b[1], undefined, { numeric: true }));
-
-function captureKeys() {
-  const dlg = $('keycap');
-  const preview = $('keycap-preview');
-  const ok = $('keycap-ok');
-  const keySel = $('keycap-key');
-  const modBoxes = [
-    [$('keycap-mod-ctrl'), MOD.ctrl],
-    [$('keycap-mod-shift'), MOD.shift],
-    [$('keycap-mod-alt'), MOD.alt],
-    [$('keycap-mod-win'), MOD.win],
-  ];
-  if (keySel.options.length === 0) {
-    keySel.append(
-      el('option', { value: '', textContent: 'Choose a key…' }),
-      ...KEY_CHOICES.map(([usage, label]) => el('option', { value: String(usage), textContent: label })),
-    );
-  }
-  let picked = null;
-  const syncManual = (modifiers, usage) => {
-    for (const [box, bit] of modBoxes) box.checked = Boolean(modifiers & bit);
-    keySel.value = usage ? String(usage) : '';
-  };
-  const updatePicked = (modifiers, usage) => {
-    if (!usage) {
-      picked = null;
-      const mods = modifierNames(modifiers);
-      preview.textContent = mods.length ? `${mods.join(' + ')} + …` : 'Waiting…';
-      ok.disabled = true;
-      return;
-    }
-    picked = { kind: 'key', modifiers, key: usage };
-    preview.textContent = [...modifierNames(modifiers), USAGE_NAME[usage]].join(' + ');
-    ok.disabled = false;
-  };
-  const onManual = () => {
-    const modifiers = modBoxes.reduce((acc, [box, bit]) => (box.checked ? acc | bit : acc), 0);
-    const usage = Number(keySel.value) || 0;
-    updatePicked(modifiers, usage);
-  };
-  syncManual(0, 0);
-  updatePicked(0, 0);
-  const onKey = e => {
-    if (e.target.closest('.keycap-manual')) return;
-    if (e.code === 'Escape' && !e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) return;
+  const src = e.target.closest('[data-drag-binding]');
+  if (!src) return;
+  const binding = JSON.parse(src.dataset.dragBinding);
+  state.dragPayload = { binding };
+  e.dataTransfer.setData('text/plain', src.dataset.dragBinding);
+  e.dataTransfer.effectAllowed = 'copy';
+  src.classList.add('dragging');
+  setTimeout(() => document.querySelectorAll('[data-drop-slot]').forEach(el => el.classList.add('drag-ready')), 0);
+});
+document.addEventListener('dragend', () => {
+  state.dragPayload = null;
+  state.dropSlot = null;
+  document.querySelectorAll('.dragging, .drag-ready, .drop-over').forEach(el => el.classList.remove('dragging', 'drag-ready', 'drop-over'));
+  updateConnectors();
+});
+document.addEventListener('dragover', e => {
+  if (!state.dragPayload) return;
+  const macroDrop = e.target.closest('[data-macro-drop]');
+  if (macroDrop && state.dragPayload.binding) {
     e.preventDefault();
-    const modifiers = (e.ctrlKey ? MOD.ctrl : 0) | (e.shiftKey ? MOD.shift : 0) | (e.altKey ? MOD.alt : 0) | (e.metaKey ? MOD.win : 0);
+    e.dataTransfer.dropEffect = 'copy';
+    macroDrop.classList.add('drop-over');
+    return;
+  } else {
+    document.querySelectorAll('[data-macro-drop].drop-over').forEach(el => el.classList.remove('drop-over'));
+  }
+  const target = e.target.closest('[data-drop-slot]');
+  if (target) {
+    e.preventDefault();
+    e.dataTransfer.dropEffect = state.dragPayload.swapFrom !== undefined ? 'move' : 'copy';
+    const idx = Number(target.dataset.dropSlot);
+    if (state.dropSlot !== idx) {
+      state.dropSlot = idx;
+      document.querySelectorAll('[data-drop-slot]').forEach(el => el.classList.toggle('drop-over', Number(el.dataset.dropSlot) === idx));
+      updateConnectors();
+    }
+  } else if (state.dropSlot !== null) {
+    state.dropSlot = null;
+    document.querySelectorAll('.drop-over').forEach(el => el.classList.remove('drop-over'));
+    updateConnectors();
+  }
+});
+document.addEventListener('drop', e => {
+  const macroDrop = e.target.closest('[data-macro-drop]');
+  if (macroDrop && state.dragPayload?.binding) {
+    e.preventDefault();
+    macroDrop.classList.remove('drop-over');
+    const b = state.dragPayload.binding;
+    state.dragPayload = null;
+    appendBindingToMacro(b);
+    return;
+  }
+  const target = e.target.closest('[data-drop-slot]');
+  if (!target || !state.dragPayload || !state.settings) return;
+  e.preventDefault();
+  const idx = Number(target.dataset.dropSlot);
+  const payload = state.dragPayload;
+  state.dragPayload = null;
+  state.dropSlot = null;
+  if (payload.swapFrom !== undefined) {
+    const from = payload.swapFrom;
+    if (from !== idx) {
+      pushHistory();
+      const tmp = state.settings.buttons[from];
+      state.settings.buttons[from] = state.settings.buttons[idx];
+      state.settings.buttons[idx] = tmp;
+      state.selectedSlot = idx;
+      SFX.bind();
+      scheduleAutoSave(`Swapped ${SLOT_META[from].short} ↔ ${SLOT_META[idx].short}`);
+    }
+    return;
+  }
+  if (payload.binding) assignBinding(idx, payload.binding);
+});
+
+/* Keyboard Capture, Macro Recording & Global Shortcuts */
+function readHeldMods(e) {
+  const m = [];
+  if (e.ctrlKey) m.push('Ctrl');
+  if (e.shiftKey) m.push('Shift');
+  if (e.altKey) m.push('Alt');
+  if (e.metaKey) m.push('Win');
+  return m;
+}
+function eventModBits(e) {
+  return (e.ctrlKey ? MOD.ctrl : 0) | (e.shiftKey ? MOD.shift : 0) | (e.altKey ? MOD.alt : 0) | (e.metaKey ? MOD.win : 0);
+}
+
+document.addEventListener('keydown', e => {
+  if (state.macroStudio?.recording) {
+    if (e.repeat) return;
+    e.preventDefault();
     const usage = KEY_USAGE[e.code];
-    if (!usage) {
-      syncManual(modifiers, 0);
-      const mods = modifierNames(modifiers);
-      preview.textContent = mods.length ? `${mods.join(' + ')} + …` : 'That key can’t be assigned';
-      return;
+    if (!usage) return;
+    const m = state.macroStudio.draft;
+    const now = performance.now();
+    if (m.steps.length > 0) {
+      const gap = state.macroStudio.meta.useStdDelay ? state.macroStudio.meta.stdDelayMs : Math.max(10, Math.round(now - state.macroStudio.lastRecTime));
+      m.steps.push({ kind: 'delay', ms: gap });
     }
-    syncManual(modifiers, usage);
-    updatePicked(modifiers, usage);
-  };
-  dlg.addEventListener('keydown', onKey);
-  keySel.addEventListener('change', onManual);
-  for (const [box] of modBoxes) box.addEventListener('change', onManual);
-  dlg.returnValue = '';
-  dlg.showModal();
-  return new Promise(resolve => dlg.addEventListener('close', () => {
-    dlg.removeEventListener('keydown', onKey);
-    keySel.removeEventListener('change', onManual);
-    for (const [box] of modBoxes) box.removeEventListener('change', onManual);
-    resolve(dlg.returnValue === 'ok' ? picked : null);
-  }, { once: true }));
-}
+    m.steps.push({ kind: 'keyDown', modifiers: eventModBits(e), code: usage });
+    state.macroStudio.lastRecTime = now;
+    render();
+    return;
+  }
 
-// ---------- Save Bar & Actions ----------
-
-function renderSaveBar() {
-  const changes = dirty() ? summarizeChanges(state.original, state.edited, buttonCount()) : [];
-  $('savebar').hidden = changes.length === 0 || state.readOnly;
-  $('save-summary').textContent = changes.length === 1 ? '1 unsaved change' : `${changes.length} unsaved changes`;
-  $('save-detail').textContent = changes.slice(0, 2).join(' · ') + (changes.length > 2 ? ` · +${changes.length - 2} more` : '');
-}
-
-async function save() {
-  if (state.busy || !state.original || !state.edited) return;
-  const changes = summarizeChanges(state.original, state.edited, buttonCount());
-  if (!changes.length) return;
-  const go = await ask({
-    title: `Save to ${profileName(state.address)}?`,
-    items: changes,
-    note: 'The profile on the mouse is backed up first, so you can undo this from Backups.',
-    ok: 'Save to mouse',
-  });
-  if (!go) return;
-  busy(async () => {
-    $('btn-save').disabled = true;
-    $('btn-save').textContent = 'Saving…';
-    try {
-      const res = await api.saveProfile(state.address, state.original, state.edited);
-      if (res.bytesChanged === 0) toast('Nothing changed on the mouse.');
-      else toast(`Saved to ${profileName(state.address)}.${res.reloaded ? ' The mouse is using it now.' : ''} Old copy saved in Backups.`);
-      await loadProfile(state.address);
-      await loadBackups();
-    } finally {
-      $('btn-save').disabled = false;
-      $('btn-save').textContent = 'Save to mouse';
+  if (state.macroStudio && !state.macroStudio.recording && (e.key === 'Delete' || e.key === 'Backspace')) {
+    const tag = document.activeElement?.tagName;
+    if (tag !== 'INPUT' && tag !== 'TEXTAREA') {
+      const m = state.macroStudio.draft;
+      if (state.macroStudio.selectedSteps?.length) {
+        e.preventDefault();
+        const prev = clone(m.steps);
+        const count = state.macroStudio.selectedSteps.length;
+        const delSet = new Set(state.macroStudio.selectedSteps);
+        m.steps = m.steps.filter((_, i) => !delSet.has(i));
+        state.macroStudio.selectedSteps = [];
+        state.macroStudio.lastSelectedStep = null;
+        SFX.del();
+        showToast(`Deleted ${count} step${count > 1 ? 's' : ''}`, { undoFn: () => { m.steps = prev; render(); } });
+        return;
+      }
+      if (e.key === 'Delete' && !state.macroStudio.isNew) {
+        e.preventDefault();
+        if (state.macroStudio.confirmDelete) {
+          deleteMacroById(m.id);
+        } else {
+          state.macroStudio.confirmDelete = true;
+          SFX.click();
+          render();
+          clearTimeout(state._delArmTimer);
+          state._delArmTimer = setTimeout(() => { if (state.macroStudio?.confirmDelete) { state.macroStudio.confirmDelete = false; render(); } }, 3500);
+        }
+        return;
+      }
     }
-  });
-}
+  }
 
-async function restoreBackup(b) {
-  if (state.busy) return;
-  const when = new Date(b.savedAt * 1000).toLocaleString();
-  const go = await ask({
-    title: `Restore ${profileName(b.address)} from ${when}?`,
-    note: 'What’s on the mouse now is backed up first.',
-    ok: 'Restore backup',
-  });
-  if (!go) return;
-  busy(async () => {
-    await api.restoreBackup(b.file);
-    toast(`Restored ${profileName(b.address)}.`);
-    if (!state.info) {
-      await refresh();
-      return;
-    }
-    if (b.address === state.address) await loadProfile(b.address);
-    await loadBackups();
-  });
-}
-
-// ---------- Wiring ----------
-
-for (const btn of document.querySelectorAll('.rail-tab')) {
-  btn.addEventListener('click', () => { state.tab = btn.dataset.tab; renderWorkspace(); });
-}
-
-$('btn-refresh').addEventListener('click', async () => {
-  if (dirty() && !(await ask({ title: 'Discard your changes?', note: 'Refresh reads the profile from the mouse again.', ok: 'Discard changes' }))) return;
-  busy(refresh);
-});
-$('btn-backups').addEventListener('click', () => $('backups-dlg').showModal());
-$('btn-onboard').addEventListener('click', () => busy(async () => {
-  await api.setOnboardMode(true);
-  toast('The mouse now uses its own memory.');
-  await refresh();
-}));
-$('btn-activate').addEventListener('click', () => busy(async () => {
-  const addr = state.address;
-  await api.setCurrentProfile(addr);
-  state.info.currentProfile = addr;
-  toast(`${profileName(addr)} is now active on the mouse.`);
-  renderTopbar();
-}));
-$('btn-add-stage').addEventListener('click', () => {
-  const s = state.edited;
-  if (state.readOnly || s.dpiStages.length >= 5) return;
-  const last = s.dpiStages[s.dpiStages.length - 1] ?? 800;
-  s.dpiStages.push(snapDpi(last >= DPI.max ? last - 400 : last + 400));
-  state.selectedStage = s.dpiStages.length - 1;
-  renderDpiView();
-  renderSaveBar();
-});
-$('tab-normal').addEventListener('click', () => { state.layer = 'buttons'; renderButtonsView(); });
-$('tab-gshift').addEventListener('click', () => { state.layer = 'gshiftButtons'; renderButtonsView(); });
-$('action-search').addEventListener('input', e => { state.actionQuery = e.target.value; renderButtonsView(); });
-$('btn-assign-keys').addEventListener('click', async () => {
-  if (state.readOnly) return;
-  const key = await captureKeys();
-  if (key) { state.edited[state.layer][state.selectedButton] = key; renderButtonsView(); renderSaveBar(); }
-});
-$('btn-disable-button').addEventListener('click', () => {
-  if (state.readOnly) return;
-  state.edited[state.layer][state.selectedButton] = { kind: 'disabled' };
-  renderButtonsView();
-  renderSaveBar();
-});
-$('btn-sync-zones').addEventListener('click', () => {
-  if (state.readOnly || state.edited.lighting.length < 2) return;
-  state.edited.lighting[1] = clone(state.edited.lighting[0]);
-  renderLightingView();
-  renderSaveBar();
-});
-$('btn-undo').addEventListener('click', () => { if (state.busy || !state.original) return; state.edited = clone(state.original); renderWorkspace(); });
-$('btn-save').addEventListener('click', save);
-
-window.addEventListener('keydown', e => {
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && dirty() && !state.readOnly && !$('confirm').open && !$('keycap').open) {
+  if (state.listeningKey) {
     e.preventDefault();
-    save();
+    state.heldMods = readHeldMods(e);
+    if (['Control', 'Shift', 'Alt', 'Meta'].includes(e.key)) { render(); return; }
+    const usage = KEY_USAGE[e.code];
+    if (!usage) return;
+    if (usage === KEY_USAGE.Escape && state.keyPickUsage === KEY_USAGE.Escape && !e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) {
+      state.keyPickUsage = null;
+      state.keyMods = { Ctrl: false, Shift: false, Alt: false, Win: false };
+      state.listeningKey = false;
+      state.heldMods = [];
+      SFX.del();
+      render();
+      return;
+    }
+    state.keyMods = { Ctrl: e.ctrlKey, Shift: e.shiftKey, Alt: e.altKey, Win: e.metaKey };
+    state.keyPickUsage = usage;
+    state.listeningKey = false;
+    state.heldMods = [];
+    SFX.click();
+    render();
+    return;
+  }
+
+  if (e.key === 'Enter' && (e.target.matches('[data-dpi-input]') || e.target.id === 'macro-name')) {
+    e.preventDefault();
+    e.target.blur();
+    return;
+  }
+
+  const activeTag = document.activeElement?.tagName;
+  const inInput = activeTag === 'INPUT' || activeTag === 'TEXTAREA';
+  const TABS = ['dpi', 'buttons', 'lighting', 'settings'];
+
+  if (e.key === 'Escape') {
+    if (state.showShortcuts) { state.showShortcuts = false; SFX.click(); render(); return; }
+    if (state.ctxMenu) { state.ctxMenu = null; render(); return; }
+    if (state.macroStudio?.isNew && state.macroStudio.draft.steps.length === 0) {
+      state.macroStudio = null; SFX.del(); render(); return;
+    }
+    if (inInput) { document.activeElement.blur(); return; }
+    if (state.macroStudio) {
+      if (state.macroStudio.selectedSteps?.length) { state.macroStudio.selectedSteps = []; SFX.click(); render(); return; }
+      state.macroStudio = null; SFX.click(); render(); return;
+    }
+    if (state.selectedSlot !== null) { state.selectedSlot = null; SFX.click(); render(); return; }
+    if (state.tab === 'buttons' && state.btnTab === 'keys' && (state.keyPickUsage != null || Object.values(state.keyMods).some(Boolean))) {
+      state.keyPickUsage = null;
+      state.keyMods = { Ctrl: false, Shift: false, Alt: false, Win: false };
+      SFX.del();
+      render();
+      return;
+    }
+  }
+
+  if (state.macroStudio && !state.macroStudio.recording) {
+    const k = e.key.toLowerCase();
+    const mod = e.ctrlKey || e.metaKey;
+    const m = state.macroStudio.draft;
+    if (state.macroStudio.phase === 'pick-type' && !inInput && !mod && !e.altKey && e.key >= '1' && e.key <= '3') {
+      e.preventDefault();
+      m.mode = MACRO_TYPES[Number(e.key) - 1].id;
+      state.macroStudio.phase = 'edit';
+      state.macroStudio.addMenuOpen = true;
+      SFX.bind();
+      render();
+      return;
+    }
+    if (((mod || e.altKey) && (k === 'd' || e.code === 'KeyD')) || e.key === 'F2') {
+      e.preventDefault();
+      e.stopPropagation();
+      const ni = document.getElementById('macro-name');
+      if (ni) { ni.focus(); ni.select(); SFX.click(); }
+      return;
+    }
+    if (mod && k === 's') { e.preventDefault(); saveCurrentMacro(); return; }
+    if (!inInput) {
+      if (mod && k === 'a') {
+        e.preventDefault();
+        state.macroStudio.selectedSteps = m.steps.map((_, i) => i);
+        SFX.click();
+        render();
+        return;
+      }
+      if (mod && (k === 'c' || k === 'x') && state.macroStudio.selectedSteps?.length) {
+        e.preventDefault();
+        const sorted = [...state.macroStudio.selectedSteps].sort((a, b) => a - b);
+        state.copiedSteps = sorted.map(i => clone(m.steps[i]));
+        if (k === 'x') {
+          const prev = clone(m.steps);
+          const delSet = new Set(sorted);
+          m.steps = m.steps.filter((_, i) => !delSet.has(i));
+          state.macroStudio.selectedSteps = [];
+          SFX.del();
+          showToast(`Cut ${sorted.length} step${sorted.length > 1 ? 's' : ''}`, { undoFn: () => { m.steps = prev; render(); } });
+        } else {
+          SFX.click();
+          showToast(`Copied ${sorted.length} step${sorted.length > 1 ? 's' : ''}`);
+        }
+        return;
+      }
+      if (mod && k === 'v' && state.copiedSteps?.length) {
+        e.preventDefault();
+        const insertAt = state.macroStudio.selectedSteps?.length ? Math.max(...state.macroStudio.selectedSteps) + 1 : m.steps.length;
+        const clones = state.copiedSteps.map(clone);
+        m.steps.splice(insertAt, 0, ...clones);
+        state.macroStudio.selectedSteps = clones.map((_, off) => insertAt + off);
+        SFX.bind();
+        showToast(`Pasted ${clones.length} step${clones.length > 1 ? 's' : ''}`);
+        return;
+      }
+    }
+  }
+
+  if (!inInput && e.key === '?') {
+    e.preventDefault();
+    state.showShortcuts = !state.showShortcuts;
+    SFX.click();
+    render();
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && (e.key === 'Tab' || e.key === '[' || e.key === ']') && state.connected) {
+    e.preventDefault();
+    const dir = (e.key === '[' || (e.key === 'Tab' && e.shiftKey)) ? -1 : 1;
+    state.tab = TABS[(TABS.indexOf(state.tab) + dir + TABS.length) % TABS.length];
+    state.macroStudio = null;
+    SFX.tab();
+    render();
+    return;
+  }
+  if (((e.altKey && e.key.toLowerCase() === 'd') || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k')) && state.connected) {
+    e.preventDefault();
+    if (state.tab !== 'buttons') { state.tab = 'buttons'; state.macroStudio = null; render(); }
+    const inp = document.getElementById('btn-search');
+    if (inp) { inp.focus(); inp.select(); SFX.click(); }
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'n' && state.tab === 'buttons' && state.btnTab === 'macros' && !state.macroStudio) {
+    e.preventDefault();
+    openMacroEditor({ id: null, offset: MACRO_OFFSET, name: `Macro ${state.macros.length + 1}`, mode: 'once', steps: [] }, true);
+    SFX.click();
+    return;
+  }
+
+  if (!inInput) {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+      e.preventDefault();
+      if (state.toastUndo) {
+        const fn = state.toastUndo;
+        state.toast = ''; state.toastUndo = null; clearTimeout(toastTimer);
+        SFX.undo();
+        fn();
+        return;
+      }
+      performUndo();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'y' || (e.key.toLowerCase() === 'z' && e.shiftKey))) {
+      e.preventDefault();
+      performRedo();
+      return;
+    }
+    if (e.altKey && e.key >= '1' && e.key <= '5' && state.connected) {
+      const idx = Number(e.key) - 1;
+      if (state.writableSlots[idx] !== undefined) {
+        e.preventDefault();
+        SFX.tab();
+        const addr = state.writableSlots[idx];
+        api.setCurrentProfile(addr).then(() => loadProfile(addr)).then(() => { render(); showToast(`Profile ${idx + 1}`); }).catch(err => showToast(err.message, { err: true }));
+      }
+      return;
+    }
+    if (e.key === '/' && state.tab === 'buttons' && !state.macroStudio) {
+      const inp = document.getElementById('btn-search');
+      if (inp) { e.preventDefault(); inp.focus(); inp.select(); SFX.click(); return; }
+    }
+    if (state.tab === 'dpi' && state.settings && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+      e.preventDefault();
+      pushHistory();
+      const delta = (e.key === 'ArrowRight' ? 1 : -1) * (e.shiftKey ? 200 : 50);
+      state.settings.dpiStages[state.selectedStage] = snapDpi(state.settings.dpiStages[state.selectedStage] + delta);
+      SFX.tick();
+      scheduleAutoSave();
+      return;
+    }
+    if (!state.macroStudio && state.tab === 'buttons' && state.btnTab === 'keys' && e.key === 'Enter' && state.selectedSlot !== null) {
+      const kb = currentKeyBinding();
+      if (kb) {
+        e.preventDefault();
+        state.undo.bind = { slot: state.selectedSlot, prevBinding: clone(state.settings.buttons[state.selectedSlot]), newBinding: clone(kb) };
+        state.undo.reset = null;
+        state.undo.disable = null;
+        assignBinding(state.selectedSlot, kb);
+        return;
+      }
+    }
+    if (!state.macroStudio && state.tab === 'buttons' && e.key === 'Delete' && state.selectedSlot !== null && state.settings) {
+      e.preventDefault();
+      const i = state.selectedSlot;
+      if (state.settings.buttons[i].kind !== 'disabled') {
+        state.undo.disable = { slot: i, prevBinding: clone(state.settings.buttons[i]) };
+        state.undo.reset = null;
+        assignBinding(i, { kind: 'disabled' });
+      }
+    }
   }
 });
-window.addEventListener('beforeunload', e => { if (dirty()) e.preventDefault(); });
 
-$('preview-badge').hidden = !isPreview;
-busy(refresh);
+document.addEventListener('keyup', e => {
+  if (state.listeningKey) {
+    state.heldMods = readHeldMods(e);
+    render();
+    return;
+  }
+  if (state.macroStudio?.recording) {
+    e.preventDefault();
+    const usage = KEY_USAGE[e.code];
+    if (!usage) return;
+    const m = state.macroStudio.draft;
+    const now = performance.now();
+    if (m.steps.length > 0) {
+      const gap = state.macroStudio.meta.useStdDelay ? state.macroStudio.meta.stdDelayMs : Math.max(10, Math.round(now - state.macroStudio.lastRecTime));
+      m.steps.push({ kind: 'delay', ms: gap });
+    }
+    m.steps.push({ kind: 'keyUp', modifiers: eventModBits(e), code: usage });
+    state.macroStudio.lastRecTime = now;
+    render();
+  }
+});
+
+function jsButtonToMouseNum(code) {
+  if (code === 0) return 1;
+  if (code === 2) return 2;
+  if (code === 1) return 3;
+  if (code === 3) return 4;
+  if (code === 4) return 5;
+  return 1;
+}
+document.addEventListener('mousedown', e => {
+  if (!state.macroStudio && state.tab === 'buttons' && (e.button === 1 || e.button === 3 || e.button === 4)) {
+    e.preventDefault();
+    const map = { 1: 2, 3: 3, 4: 4 };
+    const el = document.querySelector(`.slot-card[data-slot="${map[e.button]}"]`);
+    if (el) { el.classList.remove('flash'); void el.offsetWidth; el.classList.add('flash'); SFX.tick(); }
+    return;
+  }
+  if (!state.macroStudio?.recording) return;
+  if (!e.target.closest('[data-rec-surface]') || e.target.closest('[data-toggle-rec]')) return;
+  e.preventDefault();
+  const m = state.macroStudio.draft;
+  const now = performance.now();
+  if (m.steps.length > 0) {
+    const gap = state.macroStudio.meta.useStdDelay ? state.macroStudio.meta.stdDelayMs : Math.max(10, Math.round(now - state.macroStudio.lastRecTime));
+    m.steps.push({ kind: 'delay', ms: gap });
+  }
+  m.steps.push({ kind: 'mouseDown', button: jsButtonToMouseNum(e.button) });
+  state.macroStudio.lastRecTime = now;
+  render();
+});
+document.addEventListener('mouseup', e => {
+  if (!state.macroStudio?.recording) return;
+  if (!e.target.closest('[data-rec-surface]') || e.target.closest('[data-toggle-rec]')) return;
+  e.preventDefault();
+  const m = state.macroStudio.draft;
+  const now = performance.now();
+  if (m.steps.length > 0) {
+    const gap = state.macroStudio.meta.useStdDelay ? state.macroStudio.meta.stdDelayMs : Math.max(10, Math.round(now - state.macroStudio.lastRecTime));
+    m.steps.push({ kind: 'delay', ms: gap });
+  }
+  m.steps.push({ kind: 'mouseUp', button: jsButtonToMouseNum(e.button) });
+  state.macroStudio.lastRecTime = now;
+  render();
+});
+
+document.addEventListener('wheel', e => {
+  const dir = e.deltaY < 0 ? 1 : -1;
+  if (e.target.closest('[data-wheel-dpi]') && state.settings) {
+    e.preventDefault();
+    pushHistory();
+    const step = e.shiftKey ? 200 : 50;
+    state.settings.dpiStages[state.selectedStage] = snapDpi(state.settings.dpiStages[state.selectedStage] + dir * step);
+    SFX.tick();
+    scheduleAutoSave();
+  } else if (e.target.matches('[data-lrate]') && !e.target.disabled && state.settings) {
+    e.preventDefault();
+    const z = state.settings.lighting[state.selectedZone];
+    z.periodMs = Math.max(1000, Math.min(20000, (z.periodMs ?? 5000) + dir * 1000));
+    SFX.tick();
+    scheduleAutoSave();
+  } else if (e.target.matches('[data-lbright]') && !e.target.disabled && state.settings) {
+    e.preventDefault();
+    const z = state.settings.lighting[state.selectedZone];
+    z.brightness = Math.max(1, Math.min(100, (z.brightness ?? 100) + dir * 5));
+    SFX.tick();
+    scheduleAutoSave();
+  } else if (e.target.matches('[data-step-ms]') && state.macroStudio) {
+    e.preventDefault();
+    const st = state.macroStudio.draft.steps[Number(e.target.dataset.stepMs)];
+    if (st) { st.ms = Math.max(1, Math.min(65535, st.ms + dir * 10)); SFX.tick(); render(); }
+  } else if (e.target.matches('[data-macro-std-ms]') && !e.target.disabled && state.macroStudio) {
+    e.preventDefault();
+    state.macroStudio.meta.stdDelayMs = Math.max(1, Math.min(5000, state.macroStudio.meta.stdDelayMs + dir * 10));
+    SFX.tick();
+    render();
+  }
+}, { passive: false });
+
+document.addEventListener('contextmenu', e => {
+  if (state.macroStudio?.recording && e.target.closest('[data-rec-surface]')) { e.preventDefault(); return; }
+  const openCtx = (menu) => {
+    e.preventDefault();
+    state.ctxMenu = { ...menu, x: Math.min(e.clientX, window.innerWidth - 200), y: Math.min(e.clientY, window.innerHeight - 175) };
+    SFX.click();
+    render();
+  };
+  const stepEl = e.target.closest('[data-select-step]');
+  if (stepEl && state.macroStudio) {
+    const idx = Number(stepEl.dataset.selectStep);
+    if (!state.macroStudio.selectedSteps?.includes(idx)) state.macroStudio.selectedSteps = [idx];
+    openCtx({ type: 'step', idx });
+    return;
+  }
+  const mCard = e.target.closest('[data-macro-card]');
+  if (mCard) { openCtx({ type: 'macro', macroId: Number(mCard.dataset.macroCard) }); return; }
+  const card = e.target.closest('.slot-card[data-slot]');
+  if (card && !state.macroStudio && state.tab === 'buttons') {
+    const slot = Number(card.dataset.slot);
+    state.selectedSlot = slot;
+    openCtx({ type: 'slot', slot });
+    return;
+  }
+  const pin = e.target.closest('[data-stage]');
+  if (pin && state.settings) {
+    const stageIdx = Number(pin.dataset.stage);
+    state.selectedStage = stageIdx;
+    openCtx({ type: 'dpi', stageIdx });
+    return;
+  }
+  const profBtn = e.target.closest('[data-profile]');
+  if (profBtn && state.connected) { openCtx({ type: 'profile', addr: Number(profBtn.dataset.profile) }); return; }
+  const zoneEl = e.target.closest('[data-zone]');
+  if (zoneEl && state.settings && state.tab === 'lighting') {
+    const zoneIdx = Number(zoneEl.dataset.zone);
+    state.selectedZone = zoneIdx;
+    openCtx({ type: 'zone', zoneIdx });
+  }
+});
+
+document.addEventListener('dblclick', e => {
+  const track = e.target.closest('[data-track]');
+  if (track && !e.target.closest('[data-stage]') && state.settings && state.settings.dpiStages.length < 5) {
+    pushHistory();
+    const rect = track.getBoundingClientRect();
+    const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const dpi = snapDpi(Math.exp(LOG_MIN + pct * (LOG_MAX - LOG_MIN)));
+    state.settings.dpiStages.push(dpi);
+    state.selectedStage = state.settings.dpiStages.length - 1;
+    state.undo.dpiRemove = null;
+    SFX.bind();
+    scheduleAutoSave(`Added ${dpi} DPI`);
+  }
+});
+
+document.addEventListener('click', async e => {
+  if (e.target.closest('[data-close-shortcuts]')) { state.showShortcuts = false; SFX.click(); render(); return; }
+
+  const ctxStepBtn = e.target.closest('[data-ctx-step]');
+  if (ctxStepBtn && state.ctxMenu?.type === 'step' && state.macroStudio) {
+    const act = ctxStepBtn.dataset.ctxStep;
+    state.ctxMenu = null;
+    const m = state.macroStudio.draft;
+    const sorted = [...(state.macroStudio.selectedSteps || [])].sort((a, b) => a - b);
+    if (act === 'copy') { state.copiedSteps = sorted.map(i => clone(m.steps[i])); SFX.click(); showToast(`Copied ${sorted.length} step${sorted.length > 1 ? 's' : ''}`); }
+    else if (act === 'cut') {
+      state.copiedSteps = sorted.map(i => clone(m.steps[i]));
+      const prev = clone(m.steps);
+      const delSet = new Set(sorted);
+      m.steps = m.steps.filter((_, i) => !delSet.has(i));
+      state.macroStudio.selectedSteps = [];
+      SFX.del();
+      showToast(`Cut ${sorted.length} step${sorted.length > 1 ? 's' : ''}`, { undoFn: () => { m.steps = prev; render(); } });
+    } else if (act === 'duplicate') {
+      const insertAt = Math.max(...sorted) + 1;
+      const clones = sorted.map(i => clone(m.steps[i]));
+      m.steps.splice(insertAt, 0, ...clones);
+      state.macroStudio.selectedSteps = clones.map((_, off) => insertAt + off);
+      SFX.bind();
+      render();
+    } else if (act === 'delete') {
+      const prev = clone(m.steps);
+      const delSet = new Set(sorted);
+      m.steps = m.steps.filter((_, i) => !delSet.has(i));
+      state.macroStudio.selectedSteps = [];
+      SFX.del();
+      showToast(`Deleted ${sorted.length} step${sorted.length > 1 ? 's' : ''}`, { undoFn: () => { m.steps = prev; render(); } });
+    }
+    return;
+  }
+
+  const ctxDpiBtn = e.target.closest('[data-ctx-dpi]');
+  if (ctxDpiBtn && state.ctxMenu?.type === 'dpi' && state.settings) {
+    const act = ctxDpiBtn.dataset.ctxDpi;
+    const idx = state.ctxMenu.stageIdx;
+    state.ctxMenu = null;
+    pushHistory();
+    if (act === 'default') { state.settings.defaultStage = idx; SFX.bind(); scheduleAutoSave(); }
+    else if (act === 'shift') { state.settings.shiftStage = idx; SFX.bind(); scheduleAutoSave(); }
+    else if (act === 'remove' && state.settings.dpiStages.length > 1) {
+      state.undo.dpiRemove = { idx, dpi: state.settings.dpiStages[idx], prevDef: state.settings.defaultStage, prevShift: state.settings.shiftStage };
+      state.settings.dpiStages.splice(idx, 1);
+      state.selectedStage = Math.min(idx, state.settings.dpiStages.length - 1);
+      state.settings.defaultStage = Math.min(state.settings.defaultStage, state.settings.dpiStages.length - 1);
+      state.settings.shiftStage = Math.min(state.settings.shiftStage, state.settings.dpiStages.length - 1);
+      SFX.del();
+      scheduleAutoSave('DPI stage removed');
+    }
+    return;
+  }
+
+  const ctxProfBtn = e.target.closest('[data-ctx-profile]');
+  if (ctxProfBtn && state.ctxMenu?.type === 'profile') {
+    const act = ctxProfBtn.dataset.ctxProfile;
+    const addr = state.ctxMenu.addr;
+    state.ctxMenu = null;
+    if (act === 'switch') {
+      try { await api.setCurrentProfile(addr); await loadProfile(addr); SFX.tab(); render(); }
+      catch (err) { showToast(err?.message || String(err), { err: true }); }
+    } else if (act === 'overwrite' && state.settings) {
+      try {
+        const dst = await api.readProfile(addr);
+        await api.saveProfile(addr, dst.settings, state.settings);
+        state.backups = await api.listBackups().catch(() => state.backups);
+        SFX.bind();
+        showToast(`Copied to Profile ${addr}`);
+      } catch (err) { showToast(err?.message || String(err), { err: true }); }
+    }
+    return;
+  }
+
+  const ctxZoneBtn = e.target.closest('[data-ctx-zone]');
+  if (ctxZoneBtn && state.ctxMenu?.type === 'zone' && state.settings) {
+    const act = ctxZoneBtn.dataset.ctxZone;
+    const zIdx = state.ctxMenu.zoneIdx;
+    state.ctxMenu = null;
+    pushHistory();
+    if (act === 'sync') {
+      const other = zIdx === 0 ? 1 : 0;
+      state.undo.syncZones = { targetIdx: other, prevZone: clone(state.settings.lighting[other]) };
+      state.settings.lighting[other] = clone(state.settings.lighting[zIdx]);
+      SFX.bind();
+      scheduleAutoSave('Lighting zones synced');
+    } else if (act === 'off') {
+      state.settings.lighting[zIdx] = { kind: 'off' };
+      SFX.del();
+      scheduleAutoSave(`Zone ${zIdx + 1} turned off`);
+    }
+    return;
+  }
+
+  const ctxMacroBtn = e.target.closest('[data-ctx-macro]');
+  if (ctxMacroBtn && state.ctxMenu?.type === 'macro') {
+    const act = ctxMacroBtn.dataset.ctxMacro;
+    const id = state.ctxMenu.macroId;
+    state.ctxMenu = null;
+    const m = state.macros.find(x => x.id === id);
+    if (act === 'edit' && m) { SFX.click(); openMacroEditor(m, false); }
+    else if (act === 'duplicate' && m) {
+      try {
+        const copy = await api.saveMacro({ ...clone(m), id: null, name: `${m.name} Copy`.slice(0, 32) });
+        state.macros = await api.listMacros();
+        SFX.bind();
+        showToast(`Duplicated "${copy.name}"`);
+      } catch (err) { showToast(err?.message || String(err), { err: true }); }
+    } else if (act === 'delete' && m) {
+      deleteMacroById(id);
+    }
+    return;
+  }
+
+  const ctxBtn = e.target.closest('[data-ctx-action]');
+  if (ctxBtn && state.ctxMenu?.type === 'slot' && state.settings) {
+    const act = ctxBtn.dataset.ctxAction;
+    const slot = state.ctxMenu.slot;
+    state.ctxMenu = null;
+    if (act === 'copy') { state.copiedBind = clone(state.settings.buttons[slot]); SFX.click(); showToast(`Copied ${SLOT_META[slot].short}`); }
+    else if (act === 'paste' && state.copiedBind) assignBinding(slot, state.copiedBind);
+    else if (act === 'reset') { state.undo.reset = { slot, prevBinding: clone(state.settings.buttons[slot]) }; assignBinding(slot, SLOT_META[slot].def); }
+    else if (act === 'disable') { state.undo.disable = { slot, prevBinding: clone(state.settings.buttons[slot]) }; assignBinding(slot, { kind: 'disabled' }); }
+    else if (act === 'enable') {
+      const restored = (state.undo.disable && state.undo.disable.slot === slot) ? state.undo.disable.prevBinding : SLOT_META[slot].def;
+      state.undo.disable = null;
+      assignBinding(slot, restored);
+    }
+    return;
+  }
+  if (state.ctxMenu && !e.target.closest('.ctx-menu')) { state.ctxMenu = null; render(); return; }
+
+  const stepEl = e.target.closest('[data-select-step]');
+  if (stepEl && state.macroStudio && !e.target.closest('[data-del-step]') && !e.target.matches('input')) {
+    const idx = Number(stepEl.dataset.selectStep);
+    const ms = state.macroStudio;
+    const cur = new Set(ms.selectedSteps || []);
+    if (e.shiftKey && ms.lastSelectedStep != null) {
+      const lo = Math.min(ms.lastSelectedStep, idx), hi = Math.max(ms.lastSelectedStep, idx);
+      if (!e.ctrlKey && !e.metaKey) cur.clear();
+      for (let i = lo; i <= hi; i++) cur.add(i);
+    } else if (e.ctrlKey || e.metaKey) {
+      cur.has(idx) ? cur.delete(idx) : cur.add(idx);
+      ms.lastSelectedStep = idx;
+    } else {
+      cur.clear(); cur.add(idx); ms.lastSelectedStep = idx;
+    }
+    ms.selectedSteps = Array.from(cur);
+    render();
+    return;
+  }
+
+  if (state.macroStudio && e.target.closest('[data-rec-surface]') && !e.target.closest('[data-select-step]') && !e.target.closest('button') && !e.target.closest('input')) {
+    if (!e.ctrlKey && !e.metaKey && !e.shiftKey && (state.macroStudio.selectedSteps?.length || state.macroStudio.colorPopOpen)) {
+      state.macroStudio.selectedSteps = [];
+      state.macroStudio.colorPopOpen = false;
+      render();
+      return;
+    }
+  }
+
+  const macroCardClick = e.target.closest('[data-macro-card]');
+  if (macroCardClick && !e.target.closest('button')) {
+    const id = Number(macroCardClick.dataset.macroCard);
+    if (state.macroStudio && state.macroStudio.draft?.id === id) {
+      if (JSON.stringify({ draft: state.macroStudio.draft, meta: state.macroStudio.meta }) === state.macroStudio.fullSnapshot) {
+        state.macroStudio = null; SFX.click(); render(); return;
+      }
+    } else if (state.selectedSlot === null) {
+      const m = state.macros.find(x => x.id === id);
+      if (m) { SFX.click(); openMacroEditor(m, false); return; }
+    }
+  }
+
+  const slotEl = e.target.closest('[data-slot]');
+  if (slotEl) {
+    SFX.click();
+    const clicked = Number(slotEl.dataset.slot);
+    state.selectedSlot = state.selectedSlot === clicked ? null : clicked;
+    state.listeningKey = false;
+    state.heldMods = [];
+    render();
+    return;
+  }
+
+  const pickKey = e.target.closest('[data-pick-usage]');
+  if (pickKey) {
+    SFX.click();
+    const u = Number(pickKey.dataset.pickUsage);
+    state.keyPickUsage = state.keyPickUsage === u ? null : u;
+    render();
+    return;
+  }
+
+  const listenEl = e.target.closest('[data-listen-key]');
+  if (listenEl && !e.target.closest('[data-bind-key]') && !e.target.closest('[data-undo]') && !e.target.closest('[data-macro-add-key]')) {
+    SFX.click();
+    state.listeningKey = !state.listeningKey;
+    state.heldMods = [];
+    render();
+    return;
+  }
+
+  const toggleStd = e.target.closest('[data-toggle-std-delay]');
+  if (toggleStd && state.macroStudio && !e.target.matches('input')) {
+    SFX.click();
+    state.macroStudio.meta.useStdDelay = !state.macroStudio.meta.useStdDelay;
+    render();
+    return;
+  }
+  const toggleDownUp = e.target.closest('[data-toggle-down-up]');
+  if (toggleDownUp && state.macroStudio) {
+    SFX.click();
+    state.macroStudio.meta.showDownUp = !state.macroStudio.meta.showDownUp;
+    render();
+    return;
+  }
+
+  const btn = e.target.closest('button, [data-zone]');
+  if (!btn) return;
+
+  if ('toggleSound' in btn.dataset) {
+    state.soundOn = !state.soundOn;
+    localStorage.setItem('ms_sound', state.soundOn ? '1' : '0');
+    if (state.soundOn) SFX.bind();
+    render();
+    return;
+  }
+  if (btn.dataset.tab || btn.dataset.btntab || btn.dataset.profile) SFX.tab();
+  else if (btn.dataset.undo || 'toastUndo' in btn.dataset) SFX.undo();
+  else if ('confirmDeleteMacro' in btn.dataset || 'delSelectedSteps' in btn.dataset || 'delStage' in btn.dataset) SFX.del();
+  else if ('toggleRec' in btn.dataset && state.macroStudio) SFX.rec(!state.macroStudio.recording);
+  else if (!btn.dataset.globalUndo && !btn.dataset.globalRedo && !btn.dataset.globalRevert && !btn.dataset.rowBind && !btn.dataset.bindKey && !btn.dataset.disableSlot && !btn.dataset.enableSlot) SFX.click();
+
+  if ('globalUndo' in btn.dataset) { performUndo(); return; }
+  if ('globalRedo' in btn.dataset) { performRedo(); return; }
+  if ('globalRevert' in btn.dataset) { performRevert(); return; }
+  if ('macroAddKey' in btn.dataset) { appendBindingToMacro(currentKeyBinding()); return; }
+  if (btn.dataset.macroAddBinding) { appendBindingToMacro(JSON.parse(btn.dataset.macroAddBinding)); return; }
+  if (btn.dataset.rowBind) { state.undo.reset = null; state.undo.disable = null; assignBinding(state.selectedSlot, JSON.parse(btn.dataset.rowBind)); return; }
+
+  if (btn.dataset.undo) {
+    const kind = btn.dataset.undo;
+    if (kind === 'bind' && state.undo.bind) { const { slot, prevBinding } = state.undo.bind; state.undo.bind = null; assignBinding(slot, prevBinding); return; }
+    if (kind === 'reset' && state.undo.reset) { const { slot, prevBinding } = state.undo.reset; state.undo.reset = null; assignBinding(slot, prevBinding); return; }
+    if (kind === 'dpiRemove' && state.undo.dpiRemove && state.settings) {
+      const { idx, dpi, prevDef, prevShift } = state.undo.dpiRemove;
+      state.settings.dpiStages.splice(idx, 0, dpi);
+      state.selectedStage = idx;
+      state.settings.defaultStage = prevDef;
+      state.settings.shiftStage = prevShift;
+      state.undo.dpiRemove = null;
+      scheduleAutoSave('DPI stage restored');
+      return;
+    }
+    if (kind === 'syncZones' && state.undo.syncZones && state.settings) {
+      const { targetIdx, prevZone } = state.undo.syncZones;
+      state.settings.lighting[targetIdx] = prevZone;
+      state.undo.syncZones = null;
+      scheduleAutoSave('Zone sync undone');
+      return;
+    }
+  }
+
+  if ('bindKey' in btn.dataset) {
+    const kb = currentKeyBinding();
+    if (kb && state.selectedSlot !== null) {
+      state.undo.bind = { slot: state.selectedSlot, prevBinding: clone(state.settings.buttons[state.selectedSlot]), newBinding: clone(kb) };
+      state.undo.reset = null;
+      state.undo.disable = null;
+      assignBinding(state.selectedSlot, kb);
+    }
+    return;
+  }
+  if (btn.dataset.resetSlot !== undefined && btn.dataset.resetSlot !== '') {
+    const i = Number(btn.dataset.resetSlot);
+    if (!equal(state.settings.buttons[i], SLOT_META[i].def)) {
+      state.undo.reset = { slot: i, prevBinding: clone(state.settings.buttons[i]) };
+      state.undo.disable = null;
+      assignBinding(i, SLOT_META[i].def);
+    }
+    return;
+  }
+  if (btn.dataset.disableSlot !== undefined && btn.dataset.disableSlot !== '') {
+    const i = Number(btn.dataset.disableSlot);
+    if (state.settings.buttons[i].kind !== 'disabled') {
+      state.undo.disable = { slot: i, prevBinding: clone(state.settings.buttons[i]) };
+      state.undo.reset = null;
+      assignBinding(i, { kind: 'disabled' });
+    }
+    return;
+  }
+  if (btn.dataset.enableSlot !== undefined) {
+    const i = Number(btn.dataset.enableSlot);
+    const restored = (state.undo.disable && state.undo.disable.slot === i) ? state.undo.disable.prevBinding : SLOT_META[i].def;
+    state.undo.disable = null;
+    assignBinding(i, restored);
+    return;
+  }
+  if (btn.dataset.accent) { state.accent = btn.dataset.accent; localStorage.setItem('ms_accent', state.accent); render(); return; }
+  if (btn.dataset.tab) { state.tab = btn.dataset.tab; state.macroStudio = null; state.listeningKey = false; state.heldMods = []; render(); return; }
+  if (btn.dataset.btntab) { state.btnTab = btn.dataset.btntab; state.btnSearch = ''; state.listeningKey = false; state.heldMods = []; render(); return; }
+  if (btn.dataset.mod) { state.keyMods[btn.dataset.mod] = !state.keyMods[btn.dataset.mod]; render(); return; }
+  if (btn.dataset.profile) {
+    const addr = Number(btn.dataset.profile);
+    if (addr === state.address) return;
+    try {
+      await api.setCurrentProfile(addr);
+      await loadProfile(addr);
+      render();
+    } catch (err) { showToast(err?.message || String(err), { err: true }); }
+    return;
+  }
+  if ('useOnboard' in btn.dataset) {
+    try { await api.setOnboardMode(true); await loadMouse(); showToast('Switched to onboard memory'); }
+    catch (err) { showToast(err?.message || String(err), { err: true }); }
+    return;
+  }
+  if (btn.dataset.copyFromBtn) { state.copyFrom = Number(btn.dataset.copyFromBtn); render(); return; }
+  if (btn.dataset.copyToBtn) { state.copyTo = Number(btn.dataset.copyToBtn); render(); return; }
+  if ('doCopyProfile' in btn.dataset) {
+    if (state.copyFrom === state.copyTo) return;
+    try {
+      const [src, dst] = await Promise.all([api.readProfile(state.copyFrom), api.readProfile(state.copyTo)]);
+      await api.saveProfile(state.copyTo, dst.settings, src.settings);
+      if (state.address === state.copyTo) await loadProfile(state.address);
+      state.backups = await api.listBackups().catch(() => state.backups);
+      SFX.bind();
+      showToast(`Copied Profile ${state.copyFrom} → Profile ${state.copyTo}`);
+    } catch (err) { showToast(err?.message || String(err), { err: true }); }
+    return;
+  }
+  if ('toastUndo' in btn.dataset && state.toastUndo) {
+    const fn = state.toastUndo;
+    state.toast = ''; state.toastUndo = null; clearTimeout(toastTimer);
+    fn();
+    return;
+  }
+
+  // Macro Studio actions
+  if ('newMacro' in btn.dataset) {
+    if (state.macroStudio?.isNew) return;
+    openMacroEditor({ id: null, offset: MACRO_OFFSET, name: `Macro ${state.macros.length + 1}`, mode: 'once', steps: [] }, true);
+    return;
+  }
+  if (btn.dataset.editMacro) {
+    const id = Number(btn.dataset.editMacro);
+    const m = state.macros.find(x => x.id === id);
+    if (state.macroStudio && state.macroStudio.draft?.id === id && JSON.stringify({ draft: state.macroStudio.draft, meta: state.macroStudio.meta }) === state.macroStudio.fullSnapshot) {
+      state.macroStudio = null; render(); return;
+    }
+    if (m) openMacroEditor(m, false);
+    return;
+  }
+  if (btn.dataset.pickMacroType && state.macroStudio) {
+    state.macroStudio.draft.mode = btn.dataset.pickMacroType;
+    state.macroStudio.phase = 'edit';
+    state.macroStudio.addMenuOpen = true;
+    render();
+    return;
+  }
+  if (btn.dataset.macroMode && state.macroStudio) { state.macroStudio.draft.mode = btn.dataset.macroMode; render(); return; }
+  if ('toggleAddMenu' in btn.dataset && state.macroStudio) { state.macroStudio.addMenuOpen = !state.macroStudio.addMenuOpen; render(); return; }
+  if ('toggleColorPop' in btn.dataset && state.macroStudio) { state.macroStudio.colorPopOpen = !state.macroStudio.colorPopOpen; render(); return; }
+  if (btn.dataset.setMacroColor !== undefined && state.macroStudio) { state.macroStudio.meta.color = btn.dataset.setMacroColor || null; state.macroStudio.colorPopOpen = false; render(); return; }
+  if ('armDeleteMacro' in btn.dataset && state.macroStudio) {
+    state.macroStudio.confirmDelete = true;
+    render();
+    clearTimeout(state._delArmTimer);
+    state._delArmTimer = setTimeout(() => { if (state.macroStudio?.confirmDelete) { state.macroStudio.confirmDelete = false; render(); } }, 3500);
+    return;
+  }
+  if (btn.dataset.confirmDeleteMacro) { deleteMacroById(Number(btn.dataset.confirmDeleteMacro)); return; }
+  if ('cancelMacro' in btn.dataset && state.macroStudio) {
+    const msCopy = clone(state.macroStudio);
+    const changed = msCopy.isNew || JSON.stringify({ draft: msCopy.draft, meta: msCopy.meta }) !== msCopy.fullSnapshot;
+    state.macroStudio = null;
+    if (changed) showToast('Discarded macro edits', { undoFn: () => { state.macroStudio = msCopy; render(); } });
+    else render();
+    return;
+  }
+  if ('saveMacro' in btn.dataset) { saveCurrentMacro(); return; }
+  if ('toggleRec' in btn.dataset && state.macroStudio) {
+    if (document.activeElement) document.activeElement.blur();
+    state.macroStudio.recording = !state.macroStudio.recording;
+    state.macroStudio.addMenuOpen = false;
+    state.macroStudio.lastRecTime = performance.now();
+    render();
+    return;
+  }
+  if (btn.dataset.addStep && state.macroStudio) {
+    const m = state.macroStudio.draft;
+    const d = state.macroStudio.meta.stdDelayMs || 50;
+    if (btn.dataset.addStep === 'text') {
+      const txt = prompt('Enter text to type:', 'gg');
+      if (txt) {
+        for (const ch of txt) {
+          const code = ch === ' ' ? KEY_USAGE.Space : KEY_USAGE[`Key${ch.toUpperCase()}`] || KEY_USAGE[`Digit${ch}`];
+          if (!code) continue;
+          if (m.steps.length) m.steps.push({ kind: 'delay', ms: d });
+          m.steps.push({ kind: 'keyDown', modifiers: 0, code }, { kind: 'delay', ms: 25 }, { kind: 'keyUp', modifiers: 0, code });
+        }
+      }
+    } else if (btn.dataset.addStep === 'delay') {
+      state.macroStudio.meta.useStdDelay = false;
+      m.steps.push({ kind: 'delay', ms: d });
+    }
+    state.macroStudio.addMenuOpen = false;
+    render();
+    return;
+  }
+  if (btn.dataset.delStep !== undefined && state.macroStudio) {
+    state.macroStudio.draft.steps.splice(Number(btn.dataset.delStep), 1);
+    render();
+    return;
+  }
+  if ('delSelectedSteps' in btn.dataset && state.macroStudio) {
+    const m = state.macroStudio.draft;
+    const prev = clone(m.steps);
+    const count = state.macroStudio.selectedSteps.length;
+    const delSet = new Set(state.macroStudio.selectedSteps);
+    m.steps = m.steps.filter((_, i) => !delSet.has(i));
+    state.macroStudio.selectedSteps = [];
+    state.macroStudio.lastSelectedStep = null;
+    showToast(`Deleted ${count} step${count > 1 ? 's' : ''}`, { undoFn: () => { m.steps = prev; render(); } });
+    return;
+  }
+  if ('clearStepSel' in btn.dataset && state.macroStudio) { state.macroStudio.selectedSteps = []; state.macroStudio.lastSelectedStep = null; render(); return; }
+
+  // DPI actions
+  if (btn.dataset.stage !== undefined) { state.selectedStage = Number(btn.dataset.stage); render(); return; }
+  if (btn.dataset.nudge && state.settings) {
+    pushHistory();
+    state.settings.dpiStages[state.selectedStage] = snapDpi(state.settings.dpiStages[state.selectedStage] + Number(btn.dataset.nudge));
+    state.undo.dpiRemove = null;
+    scheduleAutoSave(); return;
+  }
+  if ('setDef' in btn.dataset && state.settings) { pushHistory(); state.settings.defaultStage = state.selectedStage; scheduleAutoSave(); return; }
+  if ('setShift' in btn.dataset && state.settings) { pushHistory(); state.settings.shiftStage = state.selectedStage; scheduleAutoSave(); return; }
+  if ('addStage' in btn.dataset && state.settings && state.settings.dpiStages.length < 5) {
+    pushHistory();
+    const last = state.settings.dpiStages[state.settings.dpiStages.length - 1] || 800;
+    state.settings.dpiStages.push(snapDpi(last + 400));
+    state.selectedStage = state.settings.dpiStages.length - 1;
+    state.undo.dpiRemove = null;
+    scheduleAutoSave(); return;
+  }
+  if ('delStage' in btn.dataset && state.settings && state.settings.dpiStages.length > 1) {
+    pushHistory();
+    const idx = state.selectedStage;
+    state.undo.dpiRemove = { idx, dpi: state.settings.dpiStages[idx], prevDef: state.settings.defaultStage, prevShift: state.settings.shiftStage };
+    state.settings.dpiStages.splice(idx, 1);
+    state.selectedStage = Math.min(idx, state.settings.dpiStages.length - 1);
+    state.settings.defaultStage = Math.min(state.settings.defaultStage, state.settings.dpiStages.length - 1);
+    state.settings.shiftStage = Math.min(state.settings.shiftStage, state.settings.dpiStages.length - 1);
+    scheduleAutoSave(); return;
+  }
+  if (btn.dataset.rate && state.settings) { pushHistory(); state.settings.reportRateHz = Number(btn.dataset.rate); scheduleAutoSave(); return; }
+
+  // Lighting & Settings
+  if (btn.dataset.zone !== undefined) { state.selectedZone = Number(btn.dataset.zone); render(); return; }
+  if (btn.dataset.effect && state.settings) {
+    pushHistory();
+    const cur = state.settings.lighting[state.selectedZone];
+    const kind = btn.dataset.effect;
+    const col = cur.color || [91, 155, 248];
+    const periodMs = cur.periodMs || 5000;
+    const brightness = cur.brightness ?? 100;
+    if (kind === 'off') state.settings.lighting[state.selectedZone] = { kind: 'off' };
+    else if (kind === 'fixed') state.settings.lighting[state.selectedZone] = { kind: 'fixed', color: col };
+    else if (kind === 'breathing') state.settings.lighting[state.selectedZone] = { kind: 'breathing', color: col, periodMs, brightness };
+    else state.settings.lighting[state.selectedZone] = { kind: 'cycle', periodMs, brightness };
+    state.undo.syncZones = null;
+    scheduleAutoSave(); return;
+  }
+  if (btn.dataset.lcolor && state.settings) {
+    pushHistory();
+    const z = state.settings.lighting[state.selectedZone];
+    const rgb = hexToRgb(btn.dataset.lcolor);
+    if (z.kind === 'off' || z.kind === 'cycle') state.settings.lighting[state.selectedZone] = { kind: 'fixed', color: rgb };
+    else z.color = rgb;
+    state.undo.syncZones = null;
+    scheduleAutoSave(); return;
+  }
+  if ('syncZones' in btn.dataset && state.settings) {
+    pushHistory();
+    const other = state.selectedZone === 0 ? 1 : 0;
+    state.undo.syncZones = { targetIdx: other, prevZone: clone(state.settings.lighting[other]) };
+    state.settings.lighting[other] = clone(state.settings.lighting[state.selectedZone]);
+    scheduleAutoSave('Lighting zones synced'); return;
+  }
+  if ('toggleRaw' in btn.dataset) { state.showRaw = !state.showRaw; render(); return; }
+  if ('refresh' in btn.dataset) { loadMouse(); return; }
+  if (btn.dataset.restoreBackup) {
+    try {
+      await api.restoreBackup(btn.dataset.restoreBackup);
+      await loadProfile(state.address);
+      state.backups = await api.listBackups().catch(() => state.backups);
+      SFX.bind();
+      showToast('Backup restored');
+    } catch (err) { showToast(err?.message || String(err), { err: true }); }
+    return;
+  }
+  if (btn.dataset.restoreMacroBackup) {
+    try {
+      await api.restoreMacroBackup(btn.dataset.restoreMacroBackup);
+      state.macros = await api.listMacros();
+      state.macroBackups = await api.listMacroBackups().catch(() => state.macroBackups);
+      SFX.bind();
+      showToast('Macro backup restored');
+    } catch (err) { showToast(err?.message || String(err), { err: true }); }
+  }
+});
+
+document.addEventListener('input', e => {
+  if (e.target.matches('[data-lrate]') && state.settings) {
+    SFX.tick();
+    state.settings.lighting[state.selectedZone].periodMs = Number(e.target.value);
+    state.undo.syncZones = null;
+    scheduleAutoSave();
+  } else if (e.target.matches('[data-lbright]') && state.settings) {
+    SFX.tick();
+    state.settings.lighting[state.selectedZone].brightness = Number(e.target.value);
+    state.undo.syncZones = null;
+    scheduleAutoSave();
+  } else if (e.target.matches('[data-lcolor-custom]') && state.settings) {
+    const z = state.settings.lighting[state.selectedZone];
+    const rgb = hexToRgb(e.target.value);
+    if (z.kind === 'off' || z.kind === 'cycle') state.settings.lighting[state.selectedZone] = { kind: 'fixed', color: rgb };
+    else z.color = rgb;
+    state.undo.syncZones = null;
+    scheduleAutoSave();
+  } else if (e.target.matches('[data-accent-custom]')) {
+    state.accent = 'custom';
+    state.customAccentHex = e.target.value.toUpperCase();
+    localStorage.setItem('ms_accent', 'custom');
+    localStorage.setItem('ms_accent_hex', state.customAccentHex);
+    render();
+  } else if (e.target.matches('[data-accent-hex]')) {
+    const raw = e.target.value.trim();
+    const hex = raw.startsWith('#') ? raw : '#' + raw;
+    if (/^#[0-9a-fA-F]{6}$/.test(hex)) {
+      state.accent = 'custom';
+      state.customAccentHex = hex.toUpperCase();
+      localStorage.setItem('ms_accent', 'custom');
+      localStorage.setItem('ms_accent_hex', state.customAccentHex);
+      render();
+      const inp = document.querySelector('[data-accent-hex]');
+      if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+    }
+  } else if (e.target.id === 'btn-search') {
+    state.btnSearch = e.target.value;
+    render();
+    const inp = document.getElementById('btn-search');
+    if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+  } else if (e.target.id === 'macro-name' && state.macroStudio) {
+    state.macroStudio.draft.name = e.target.value;
+  } else if (e.target.matches('[data-step-ms]') && state.macroStudio) {
+    state.macroStudio.draft.steps[Number(e.target.dataset.stepMs)].ms = Math.max(1, Number(e.target.value) || 50);
+  } else if (e.target.matches('[data-macro-std-ms]') && state.macroStudio) {
+    state.macroStudio.meta.stdDelayMs = Math.max(1, Number(e.target.value) || 50);
+  }
+});
+
+document.addEventListener('focusin', e => {
+  if (e.target.matches('[data-dpi-input], [data-accent-hex], [data-step-ms], [data-macro-std-ms]')) e.target.select();
+});
+document.addEventListener('focusout', e => {
+  if (e.target.id === 'macro-name' && state.macroStudio && !state.macroStudio.draft.name.trim()) {
+    state.macroStudio.draft.name = state.macroStudio.initialName || `Macro ${state.macros.length + 1}`;
+    e.target.value = state.macroStudio.draft.name;
+    render();
+  }
+});
+document.addEventListener('change', e => {
+  if (e.target.matches('[data-dpi-input]') && state.settings) {
+    const snapped = snapDpi(e.target.value);
+    pushHistory();
+    state.settings.dpiStages[state.selectedStage] = snapped;
+    SFX.bind();
+    scheduleAutoSave(`${snapped} DPI`);
+  } else if (e.target.matches('[data-copy-from]')) {
+    state.copyFrom = Number(e.target.value);
+    render();
+  } else if (e.target.matches('[data-copy-to]')) {
+    state.copyTo = Number(e.target.value);
+    render();
+  }
+});
+
+loadMouse();

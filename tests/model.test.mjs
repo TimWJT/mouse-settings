@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import { deepStrictEqual as assertEquals } from 'node:assert/strict';
 import sample from '../src/sample-profile.json' with { type: 'json' };
-import { bindingLabel, summarizeChanges, snapDpi, KEY_USAGE, clone, rgbToHex, hexToRgb } from '../src/model.js';
+import { ok } from 'node:assert/strict';
+import { bindingLabel, summarizeChanges, snapDpi, KEY_USAGE, clone, rgbToHex, hexToRgb, equal, macroBinding, findMacro, macroProblems, maxMacroSteps, partnerStep } from '../src/model.js';
 
 test('sample bindings get readable labels', () => {
   assertEquals(bindingLabel(sample.buttons[0]), 'Left click');
@@ -67,4 +68,48 @@ test('DPI snaps to the sensor range in 50s', () => {
 test('colour hex round trip', () => {
   assertEquals(rgbToHex([255, 0, 4]), '#FF0004');
   assertEquals(hexToRgb('#ff0004'), [255, 0, 4]);
+});
+
+test('equal ignores key order', () => {
+  ok(equal({ kind: 'macro', sector: 6, offset: 48 }, { offset: 48, kind: 'macro', sector: 6 }));
+  ok(!equal({ kind: 'macro', sector: 6, offset: 48 }, { kind: 'macro', sector: 6, offset: 48, id: 6 }));
+  ok(equal([{ a: 1, b: [1, 2] }], [{ b: [1, 2], a: 1 }]));
+  ok(!equal([1, 2], [2, 1]));
+});
+
+test('macro bindings point at the macro sector and are labelled by name', () => {
+  const macros = [{ id: 6, offset: 48, name: 'Copy', mode: 'once', steps: [] }];
+  assertEquals(macroBinding(macros[0]), { kind: 'macro', sector: 6, offset: 48 });
+  assertEquals(bindingLabel({ kind: 'macro', sector: 6, offset: 48 }, macros), 'Macro: Copy');
+  assertEquals(bindingLabel({ kind: 'macro', sector: 9, offset: 64 }, macros), 'Macro (9:64)');
+  assertEquals(findMacro({ kind: 'macro', sector: 9, offset: 64 }, macros), undefined);
+  const after = clone(sample);
+  after.buttons[3] = macroBinding(macros[0]);
+  ok(summarizeChanges(sample, after, 11, macros)[0].endsWith('→ Macro: Copy'));
+});
+
+test('macro checks match the Rust rules', () => {
+  const m = steps => ({ name: 'A', mode: 'once', steps });
+  assertEquals(macroProblems(m([{ kind: 'keyDown', code: 6, modifiers: 1 }, { kind: 'keyUp', code: 6, modifiers: 1 }])), []);
+  ok(macroProblems(m([{ kind: 'keyDown', code: 6, modifiers: 1 }]))[0].includes('never released'));
+  ok(macroProblems(m([{ kind: 'keyUp', code: 6, modifiers: 0 }]))[0].includes('never pressed'));
+  ok(macroProblems(m([{ kind: 'keyDown', code: 6, modifiers: 1 }, { kind: 'keyUp', code: 6, modifiers: 0 }]))[0].includes('different modifier'));
+  ok(macroProblems(m([{ kind: 'delay', ms: 0 }]))[0].includes('1 to 65535'));
+  ok(macroProblems({ ...m([{ kind: 'delay', ms: 1 }]), name: 'é'.repeat(17) })[0].includes('32 bytes'));
+  assertEquals(maxMacroSteps('once'), 68);
+  assertEquals(maxMacroSteps('hold'), 68);
+  ok(macroProblems(m(Array(69).fill({ kind: 'delay', ms: 1 })))[0].includes('At most 68'));
+});
+
+test('removing a key step finds its partner', () => {
+  const steps = [
+    { kind: 'keyDown', code: 6, modifiers: 1 }, { kind: 'delay', ms: 5 }, { kind: 'keyUp', code: 6, modifiers: 1 },
+  ];
+  assertEquals(partnerStep(steps, 0), 2);
+  assertEquals(partnerStep(steps, 2), 0);
+  assertEquals(partnerStep(steps, 1), -1);
+});
+
+test('modifier keys alone have no key usage', () => {
+  for (const code of ['ControlLeft', 'ShiftLeft', 'AltLeft', 'MetaLeft', 'ControlRight']) assertEquals(KEY_USAGE[code], undefined);
 });

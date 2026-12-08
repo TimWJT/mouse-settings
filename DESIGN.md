@@ -1,25 +1,22 @@
 # Mouse Settings design
 
-**Character:** exact, quiet, hands-on. **World:** a hardware spec sheet next to the matte-black mouse.
+**Character:** clean, fixed-size, self-explanatory, dark-first. Pure onboard memory only (no Host Mode, no per-game background watcher, no Actions).
 
 ## Tokens (see `src/app.css`)
-- Neutral greys (hue 260, near-zero chroma) for background, surface, border and text. Light and dark follow the OS.
-- **One accent:** signal orange, `oklch(0.56 0.16 48)` light / `oklch(0.74 0.15 55)` dark. Only for the primary action, selected segments, the current profile and the starting-stage underline.
-- Warn notices: a pale amber background with dark amber text. Errors: a red toast.
-- Type: Segoe UI Variable (native Windows), tabular numbers everywhere numbers appear. Cascadia Mono only for the raw-bytes panel.
-- Shape: radius 6 (controls) and 10 (cards, dialogs). Borders only, no shadows. Spacing on 4/8.
+- **Soft dark tonal layers (no harsh borders):** `#17181d` sidebar, `#131417` canvas, `#1e2025` cards, `#272a31` / `#323640` active controls, with a subtle top-edge light catch (`inset 0 1px 0 rgba(255, 255, 255, 0.045)`).
+- **High-legibility text:** `#f0f1f5` primary, `#c8cbd6` secondary, `#9ea3b2` labels.
+- **Configurable accent:** 6 dark-mode swatches (Blue, Orange, Amber, Green, Purple, Pink) in the sidebar footer, saved in `localStorage`.
 
-## Layout
-Left rail (260px): mouse status, profiles on the mouse, backups. Main column (max 980px): Sensitivity, Buttons, Lighting, raw bytes. A save bar pinned to the bottom appears only when there are unsaved changes. Below 760px the rail stacks on top.
-
-**Signature:** DPI stages as big numbers in a row of cards; the starting stage is underlined in the accent.
+## Layout (Locked `100vh`, zero resizing/jumping between tabs)
+- **Single left sidebar (`238px`):** device card + profile switcher (`P1 / P2 / F1` + `Set active`), primary nav (`Sensitivity`, `Buttons`, `Lighting`, `Raw bytes`), Accent swatches, `Backups` & `Refresh`, and the `Save to mouse` / `Discard` dock.
+- **Sensitivity (DPI):**
+  - Top full-width **DPI Speeds** card: logarithmic slider (drag pins or click empty track to add up to 5 stages, automatic label stagger) + inline bottom bar `[ −50 | DPI | +50 ]`, `Default`, `DPI Shift`, `Remove`.
+  - Bottom **Report Rate** card: ascending `125 Hz · 250 Hz · 500 Hz · 1000 Hz`.
+- **Buttons:** `Normal` / `G-Shift` toggle + fixed-height 2-pane split: clickable G502 schematic & 11-slot list on the left; `Commands`, `Keys` (inline live capture + modifiers/dropdown), `System`, and `Macros` (list + inline macro editor) on the right.
+- **Lighting:** fixed-height 2-pane split: live animated mouse LED preview (clickable Zone 1/2) on the left; underline Zone tabs, Effect (`Off / Fixed / Breathing / Cycle`), Colour, Effect Rate (`ms`), Effect Brightness (`%`), and `Sync Lighting Zones` on the right.
+- **Raw Bytes:** fixed-height scrollable 256-byte hex dump.
 
 ## Rules
-- Labels say what happens: "Save to mouse", "Undo changes", "Use the mouse's own memory", "Restore".
-- Nothing reaches the mouse without the confirm dialog, which lists every change in plain words.
-- Unknown values are shown as "Unknown (…)" and kept as is; never silently replaced.
-
-## Never
-- More than one accent, gradients, shadows on cards, emoji icons.
-- Auto-saving or writing on every slider move.
-- Guessing physical names for slots 6–11 or the lighting zones until confirmed on the real mouse.
+- **Self-explanatory UI:** no instructional filler text.
+- Nothing reaches the mouse without the confirm dialog listing every change.
+- Unknown values are preserved byte-for-byte intact.

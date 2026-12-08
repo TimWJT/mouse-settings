@@ -9,12 +9,17 @@
 //! - 5 memoryRead `[sector_hi, sector_lo, offset_hi, offset_lo]` → 16 bytes
 //! - 6 memoryWriteStart `[sector_hi, sector_lo, offset_hi, offset_lo, len_hi, len_lo]`
 //! - 7 memoryWrite `[16 bytes]`, 8 memoryWriteEnd
+//!
+//! Macros (see `macros.rs`) live one per sector, in sectors above the profile slots that the
+//! profile directory doesn't list. A sector is only written if it is empty (all `0xFF`) or
+//! holds a macro this app wrote; anything else on the mouse is never overwritten.
 
 use serde::Serialize;
 
 use crate::error::Error;
 use crate::hidpp::{Hidpp, Transport, FEATURE_ROOT, PARAMS_LEN};
-use crate::profile::{crc16, ProfileImage, Settings, PROFILE_LEN};
+use crate::macros::{self, Macro, SectorKind, CODE_AT, MACRO_FORMAT};
+use crate::profile::{crc16, Binding, ProfileImage, Settings, PROFILE_LEN};
 
 pub const FEATURE_FW_INFO: u16 = 0x0003;
 pub const FEATURE_NAME: u16 = 0x0005;
@@ -198,8 +203,8 @@ impl<T: Transport> Mouse<T> {
         })
     }
 
-    /// Checks that `address` is a profile this app may write, and returns the description.
-    fn check_writable(&mut self, address: u16) -> Result<Description, Error> {
+    /// Returns the description after checking the mouse uses the sector size this app handles.
+    fn checked_description(&mut self) -> Result<Description, Error> {
         let description = self.description()?;
         if description.sector_size as usize != PROFILE_LEN {
             return Err(Error::Refused(format!(
@@ -207,6 +212,11 @@ impl<T: Transport> Mouse<T> {
                 description.sector_size
             )));
         }
+        Ok(description)
+    }
+
+    /// Reads the profile directory, refusing if its checksum fails.
+    fn checked_directory(&mut self) -> Result<Vec<Slot>, Error> {
         let directory = self.read_sector(DIRECTORY_SECTOR, PROFILE_LEN)?;
         // Like a profile, the directory ends in a CRC-CCITT (libratbag checks it too). If it
         // fails, the mouse ignores the directory and runs a factory profile: don't write.
@@ -216,7 +226,13 @@ impl<T: Transport> Mouse<T> {
                 "the mouse's profile list fails its checksum. Set the mouse up once in Logitech G Hub".into(),
             ));
         }
-        match parse_directory(&directory).into_iter().find(|s| s.address == address) {
+        Ok(parse_directory(&directory))
+    }
+
+    /// Checks that `address` is a profile this app may write, and returns the description.
+    fn check_writable(&mut self, address: u16) -> Result<Description, Error> {
+        let description = self.checked_description()?;
+        match self.checked_directory()?.into_iter().find(|s| s.address == address) {
             Some(s) if s.writable && s.enabled => Ok(description),
             Some(s) if !s.writable => Err(Error::Refused("factory profiles can't be changed".into())),
             Some(_) => Err(Error::Refused(format!("profile {address} is switched off on the mouse"))),
@@ -294,7 +310,238 @@ impl<T: Transport> Mouse<T> {
             ));
         }
         let new = current.with_settings(wanted)?;
+        // A button newly pointed at a macro must point at one this app wrote, at its start.
+        let changed_macros: Vec<Binding> = wanted
+            .buttons
+            .iter()
+            .zip(&base.buttons)
+            .chain(wanted.gshift_buttons.iter().zip(&base.gshift_buttons))
+            .filter(|(w, b)| w != b)
+            .filter_map(|(w, _)| matches!(w, Binding::Macro { .. }).then_some(*w))
+            .collect();
+        if !changed_macros.is_empty() {
+            let sectors = self.macro_sectors()?;
+            for b in changed_macros {
+                let Binding::Macro { sector, offset } = b else { continue };
+                let ours = sectors.contains(&sector)
+                    && matches!(self.read_macro_sector(sector)?, Some(SectorKind::Ours(_)));
+                if !ours || offset != CODE_AT {
+                    return Err(Error::Refused(format!("there's no macro at sector {sector}, offset {offset}")));
+                }
+            }
+        }
         self.write_profile_checked(address, &current, &new, backup)
+    }
+
+    /// The `getDescription` macro format byte.
+    pub fn macro_format(&mut self) -> Result<u8, Error> {
+        Ok(self.hidpp.call(FEATURE_ONBOARD, 0, &[])?[2])
+    }
+
+    /// Sectors this app may keep macros in: above the profile slots, below the factory
+    /// area, and not listed in the profile directory.
+    fn macro_sectors(&mut self) -> Result<Vec<u16>, Error> {
+        let description = self.checked_description()?;
+        let format = self.macro_format()?;
+        if format != MACRO_FORMAT {
+            return Err(Error::Refused(format!("the mouse uses macro format {format:#04X}, which this app doesn't know")));
+        }
+        let listed: Vec<u16> = self.checked_directory()?.iter().map(|s| s.address).collect();
+        let first = description.profile_count as u16 + 1;
+        let end = (description.sector_count as u16).min(ROM_BASE);
+        Ok((first..end).filter(|s| !listed.contains(s)).collect())
+    }
+
+    /// Reads and classifies a macro sector. `None` if the mouse won't read that sector.
+    fn read_macro_sector(&mut self, sector: u16) -> Result<Option<SectorKind>, Error> {
+        Ok(self.read_macro_bytes(sector)?.map(|b| macros::classify(sector, &b)))
+    }
+
+    fn read_macro_bytes(&mut self, sector: u16) -> Result<Option<Vec<u8>>, Error> {
+        match self.read_sector(sector, macros::SECTOR_LEN) {
+            Ok(b) => Ok(Some(b)),
+            // Invalid argument / out of range: the sector isn't there to use.
+            Err(Error::Device { code: 0x02 | 0x03, .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Every macro this app saved on the mouse, by sector.
+    pub fn list_macros(&mut self) -> Result<Vec<Macro>, Error> {
+        let mut out = Vec::new();
+        for sector in self.macro_sectors()? {
+            if let Some(SectorKind::Ours(m)) = self.read_macro_sector(sector)? {
+                out.push(m);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Profiles (address, button index from 0, G-Shift?) whose buttons run the macro in `sector`.
+    fn macro_users(&mut self, sector: u16) -> Result<Vec<(u16, usize, bool)>, Error> {
+        let mut users = Vec::new();
+        for slot in self.checked_directory()?.into_iter().filter(|s| s.writable) {
+            let s = self.read_profile(slot.address)?.settings();
+            for (gshift, list) in [(false, &s.buttons), (true, &s.gshift_buttons)] {
+                for (i, b) in list.iter().enumerate() {
+                    if matches!(b, Binding::Macro { sector: at, .. } if *at == sector) {
+                        users.push((slot.address, i, gshift));
+                    }
+                }
+            }
+        }
+        Ok(users)
+    }
+
+    /// Saves `m` to its sector (`m.id`), or to the first empty one if `m.id` is `None`.
+    /// `backup` gets the sector's old bytes before anything is written.
+    pub fn save_macro(
+        &mut self,
+        m: &Macro,
+        backup: impl FnOnce(u16, &[u8]) -> Result<String, Error>,
+    ) -> Result<Macro, Error> {
+        let new = macros::encode_sector(m)?;
+        let sectors = self.macro_sectors()?;
+        let (sector, before) = match m.id {
+            Some(id) => {
+                if !sectors.contains(&id) {
+                    return Err(Error::Refused(format!("sector {id} isn't a macro sector")));
+                }
+                let before = self.read_macro_bytes(id)?.ok_or_else(|| Error::Refused(format!("sector {id} can't be read")))?;
+                match macros::classify(id, &before) {
+                    SectorKind::Ours(_) => (id, before),
+                    SectorKind::Empty => return Err(Error::Refused("that macro is no longer on the mouse".into())),
+                    SectorKind::Foreign => {
+                        return Err(Error::Refused(format!("sector {id} holds data this app didn't write")))
+                    }
+                }
+            }
+            None => {
+                let mut free = None;
+                for s in sectors {
+                    if let Some(b) = self.read_macro_bytes(s)? {
+                        if macros::classify(s, &b) == SectorKind::Empty {
+                            free = Some((s, b));
+                            break;
+                        }
+                    }
+                }
+                free.ok_or_else(|| Error::Refused("the mouse has no free space for another macro".into()))?
+            }
+        };
+        self.write_macro_checked(sector, &before, &new, backup)?;
+        self.reload_if_current_uses(sector);
+        match macros::decode_sector(sector, &new) {
+            Some(saved) => Ok(saved),
+            None => Err(Error::Invalid("The saved macro couldn't be read back".into())),
+        }
+    }
+
+    /// Erases the macro in sector `id`. Refused while any profile's button still runs it.
+    pub fn delete_macro(
+        &mut self,
+        id: u16,
+        backup: impl FnOnce(u16, &[u8]) -> Result<String, Error>,
+    ) -> Result<(), Error> {
+        if !self.macro_sectors()?.contains(&id) {
+            return Err(Error::Refused(format!("sector {id} isn't a macro sector")));
+        }
+        let before = self.read_macro_bytes(id)?.ok_or_else(|| Error::Refused(format!("sector {id} can't be read")))?;
+        match macros::classify(id, &before) {
+            SectorKind::Ours(_) => {}
+            SectorKind::Empty => return Ok(()),
+            SectorKind::Foreign => return Err(Error::Refused(format!("sector {id} holds data this app didn't write"))),
+        }
+        if let Some(&(profile, button, gshift)) = self.macro_users(id)?.first() {
+            let which = if gshift { "G-Shift button" } else { "button" };
+            return Err(Error::Refused(format!(
+                "profile {profile}'s {which} {} still runs this macro. Change that button first",
+                button + 1
+            )));
+        }
+        self.write_macro_checked(id, &before, &[0xFF; macros::SECTOR_LEN], backup)
+    }
+
+    /// Backs up, writes and reads back one macro sector.
+    fn write_macro_checked(
+        &mut self,
+        sector: u16,
+        before: &[u8],
+        new: &[u8; macros::SECTOR_LEN],
+        backup: impl FnOnce(u16, &[u8]) -> Result<String, Error>,
+    ) -> Result<(), Error> {
+        let empty = new.iter().all(|&b| b == 0xFF);
+        if !empty && macros::decode_sector(sector, new).is_none() {
+            return Err(Error::Refused("the new macro's checksum is wrong".into()));
+        }
+        if before == new {
+            return Ok(());
+        }
+        let backup_file = backup(sector, before)?;
+        let after_write =
+            |cause: Error| Error::MacroAfterWrite { cause: Box::new(cause), backup: backup_file.clone() };
+        self.write_sector(sector, new).map_err(after_write)?;
+        let after = self.read_sector(sector, macros::SECTOR_LEN).map_err(after_write)?;
+        if after != new {
+            return Err(after_write(Error::Invalid("The mouse saved something different from what was sent.".into())));
+        }
+        Ok(())
+    }
+
+    /// Puts a macro backup (`bytes`, a whole sector: empty or one of this app's macros) back
+    /// into `sector`. Only into a sector that is empty or holds this app's macro, and an
+    /// empty backup is refused while a button still runs the macro it would erase.
+    pub fn restore_macro(
+        &mut self,
+        sector: u16,
+        bytes: &[u8],
+        backup: impl FnOnce(u16, &[u8]) -> Result<String, Error>,
+    ) -> Result<(), Error> {
+        let new: [u8; macros::SECTOR_LEN] =
+            bytes.try_into().map_err(|_| Error::Invalid("That macro backup isn't 256 bytes".into()))?;
+        let restoring_empty = macros::classify(sector, &new) == SectorKind::Empty;
+        if !restoring_empty && macros::decode_sector(sector, &new).is_none() {
+            return Err(Error::Refused("that backup isn't a macro this app wrote".into()));
+        }
+        if !self.macro_sectors()?.contains(&sector) {
+            return Err(Error::Refused(format!("sector {sector} isn't a macro sector")));
+        }
+        let before =
+            self.read_macro_bytes(sector)?.ok_or_else(|| Error::Refused(format!("sector {sector} can't be read")))?;
+        match macros::classify(sector, &before) {
+            SectorKind::Foreign => {
+                return Err(Error::Refused(format!("sector {sector} holds data this app didn't write")))
+            }
+            SectorKind::Ours(_) if restoring_empty => {
+                if let Some(&(profile, button, gshift)) = self.macro_users(sector)?.first() {
+                    let which = if gshift { "G-Shift button" } else { "button" };
+                    return Err(Error::Refused(format!(
+                        "profile {profile}'s {which} {} still runs the macro this would erase. Change that button first",
+                        button + 1
+                    )));
+                }
+            }
+            _ => {}
+        }
+        self.write_macro_checked(sector, &before, &new, backup)?;
+        self.reload_if_current_uses(sector);
+        Ok(())
+    }
+
+    /// Makes the mouse reload its profile if it runs the macro in `sector`. Best effort:
+    /// the write already succeeded and was verified. Only the current profile matters, so
+    /// only it is read.
+    fn reload_if_current_uses(&mut self, sector: u16) {
+        let Ok(current) = self.current_profile() else { return };
+        let Ok(slots) = self.checked_directory() else { return };
+        if !slots.iter().any(|s| s.address == current && s.writable && s.enabled) {
+            return;
+        }
+        let Ok(profile) = self.read_profile(current) else { return };
+        let s = profile.settings();
+        if s.buttons.iter().chain(&s.gshift_buttons).any(|b| matches!(b, Binding::Macro { sector: at, .. } if *at == sector)) {
+            let _ = self.set_current_profile(current);
+        }
     }
 }
 

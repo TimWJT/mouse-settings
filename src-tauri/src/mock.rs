@@ -43,6 +43,11 @@ impl MockMouse {
         sectors.insert(0x0001, sample().bytes().to_vec());
         sectors.insert(0x0002, sample().bytes().to_vec());
         sectors.insert(0x0101, sample().bytes().to_vec());
+        // Empty sectors above the 5 profile slots, for macros. Sectors 9..16 answer
+        // "invalid argument", as an unreadable sector would.
+        for s in 6..=8 {
+            sectors.insert(s, vec![0xFF; PROFILE_LEN]);
+        }
         MockMouse {
             sectors,
             sector_size: PROFILE_LEN as u16,

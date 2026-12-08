@@ -326,3 +326,202 @@ fn worker_reconnects_once_when_stale_handle_fails_during_drain() {
         assert_eq!(OPENS.load(Ordering::SeqCst), 2);
     });
 }
+
+// ---- Onboard macros ----
+
+use crate::macros::{self, tests::ctrl_c, Macro, MacroMode, Step, CODE_AT};
+
+type SectorBackups = Vec<(u16, Vec<u8>)>;
+
+fn keep<'a>(log: &'a mut SectorBackups) -> impl FnOnce(u16, &[u8]) -> Result<String, Error> + 'a {
+    move |s, b| {
+        log.push((s, b.to_vec()));
+        Ok(format!("macro-{s}-1.bin"))
+    }
+}
+
+fn no_macro_backup(_: u16, _: &[u8]) -> Result<String, Error> {
+    Ok("macro.bin".into())
+}
+
+#[test]
+fn a_new_macro_goes_to_the_first_empty_sector_after_a_backup() {
+    let mut m = mouse();
+    let mut log = Vec::new();
+    let saved = m.save_macro(&ctrl_c(), keep(&mut log)).unwrap();
+    assert_eq!(saved.id, Some(6));
+    assert_eq!(saved.offset, CODE_AT);
+    assert_eq!(log, vec![(6, vec![0xFF; 256])], "old bytes backed up first");
+    assert_eq!(sim(&mut m).writes_started, vec![6]);
+    assert_eq!(m.list_macros().unwrap(), vec![saved.clone()]);
+
+    let second = m.save_macro(&Macro { name: "Two".into(), ..ctrl_c() }, no_macro_backup).unwrap();
+    assert_eq!(second.id, Some(7));
+    assert_eq!(m.list_macros().unwrap().len(), 2);
+}
+
+#[test]
+fn saving_with_an_id_overwrites_that_macro_only() {
+    let mut m = mouse();
+    let first = m.save_macro(&ctrl_c(), no_macro_backup).unwrap();
+    let mut edited = first.clone();
+    edited.mode = MacroMode::Hold;
+    edited.steps.insert(1, Step::Delay { ms: 500 });
+    let saved = m.save_macro(&edited, no_macro_backup).unwrap();
+    assert_eq!(saved, edited);
+    assert_eq!(sim(&mut m).writes_started, vec![6, 6]);
+    // Saving the same thing again writes nothing.
+    m.save_macro(&edited, |_, _| panic!("no backup when nothing changes")).unwrap();
+    assert_eq!(sim(&mut m).writes_started.len(), 2);
+}
+
+#[test]
+fn foreign_data_profiles_and_unknown_sectors_are_never_written() {
+    let mut m = mouse();
+    sim(&mut m).sectors.insert(6, vec![0x12; 256]); // e.g. a G Hub macro
+    for id in [6, 1, 2, 0, 9, 0x0101] {
+        let err = m.save_macro(&Macro { id: Some(id), ..ctrl_c() }, no_macro_backup).unwrap_err();
+        assert!(matches!(err, Error::Refused(_)), "{id}: {err:?}");
+        assert!(matches!(m.delete_macro(id, no_macro_backup), Err(Error::Refused(_))), "{id}");
+    }
+    assert!(sim(&mut m).writes_started.is_empty());
+    // A new macro skips the foreign sector.
+    assert_eq!(m.save_macro(&ctrl_c(), no_macro_backup).unwrap().id, Some(7));
+    assert_eq!(sim(&mut m).sectors[&6], vec![0x12; 256]);
+}
+
+#[test]
+fn full_memory_is_refused() {
+    let mut m = mouse();
+    for _ in 0..3 {
+        m.save_macro(&ctrl_c(), no_macro_backup).unwrap();
+    }
+    let err = m.save_macro(&ctrl_c(), no_macro_backup).unwrap_err().to_string();
+    assert!(err.contains("no free space"), "{err}");
+}
+
+#[test]
+fn invalid_macros_are_refused_before_any_io() {
+    let mut m = mouse();
+    sim(&mut m).unplugged = true;
+    let bad = Macro { steps: vec![Step::KeyDown { code: 4, modifiers: 0 }], ..ctrl_c() };
+    assert!(matches!(m.save_macro(&bad, no_macro_backup), Err(Error::Invalid(_))));
+}
+
+#[test]
+fn macro_write_is_verified_and_names_the_backup() {
+    let mut m = mouse();
+    sim(&mut m).corrupt_next_write = true;
+    let err = m.save_macro(&ctrl_c(), |_, _| Ok("macro-6-9.bin".into())).unwrap_err();
+    assert!(matches!(err, Error::MacroAfterWrite { .. }), "{err:?}");
+    assert!(err.to_string().contains("macro-6-9.bin"), "{err}");
+
+    let mut m = mouse();
+    sim(&mut m).fail_write_end = true;
+    let err = m.save_macro(&ctrl_c(), no_macro_backup).unwrap_err();
+    assert!(matches!(err, Error::MacroAfterWrite { .. }), "{err:?}");
+}
+
+#[test]
+fn failed_macro_backup_stops_the_write() {
+    let mut m = mouse();
+    let err = m.save_macro(&ctrl_c(), |_, _| Err(Error::Refused("disk full".into()))).unwrap_err();
+    assert!(err.to_string().contains("disk full"));
+    assert!(sim(&mut m).writes_started.is_empty());
+}
+
+#[test]
+fn unknown_macro_format_or_bad_directory_is_refused() {
+    let mut m = mouse();
+    sim(&mut m).sectors.get_mut(&0).unwrap()[3] ^= 0x01;
+    assert!(m.save_macro(&ctrl_c(), no_macro_backup).unwrap_err().to_string().contains("profile list"));
+    let mut m = mouse();
+    sim(&mut m).sector_size = 255;
+    assert!(m.list_macros().unwrap_err().to_string().contains("255-byte"));
+    assert!(sim(&mut m).writes_started.is_empty());
+}
+
+fn bind_button_6_to(m: &mut Mouse<MockMouse>, sector: u16) -> Result<crate::device::WriteReport, Error> {
+    let base = m.read_profile(1).unwrap().settings();
+    let mut wanted = base.clone();
+    wanted.buttons[5] = Binding::Macro { sector, offset: CODE_AT };
+    m.save_settings(1, &base, &wanted, no_backup)
+}
+
+#[test]
+fn binding_a_button_to_a_macro_and_deleting_it() {
+    let mut m = mouse();
+    let saved = m.save_macro(&ctrl_c(), no_macro_backup).unwrap();
+    let id = saved.id.unwrap();
+    bind_button_6_to(&mut m, id).unwrap();
+    assert_eq!(&sim(&mut m).sectors[&1][32 + 5 * 4..32 + 6 * 4], &[0x00, 0x06, 0x00, 0x30]);
+    assert_eq!(m.read_profile(1).unwrap().settings().buttons[5], Binding::Macro { sector: 6, offset: 0x30 });
+
+    // Editing a macro the current profile uses reloads that profile.
+    let reloads = sim(&mut m).reloads;
+    m.save_macro(&Macro { name: "Renamed".into(), ..saved }, no_macro_backup).unwrap();
+    assert_eq!(sim(&mut m).reloads, reloads + 1);
+
+    let err = m.delete_macro(id, no_macro_backup).unwrap_err().to_string();
+    assert!(err.contains("button 6 still runs"), "{err}");
+
+    let base = m.read_profile(1).unwrap().settings();
+    let mut wanted = base.clone();
+    wanted.buttons[5] = Binding::Mouse { button: 6 };
+    m.save_settings(1, &base, &wanted, no_backup).unwrap();
+    let mut log = Vec::new();
+    m.delete_macro(id, keep(&mut log)).unwrap();
+    assert_eq!(log[0].0, 6);
+    assert!(macros::decode_sector(6, &log[0].1).is_some(), "backup holds the macro");
+    assert_eq!(sim(&mut m).sectors[&6], vec![0xFF; 256]);
+    assert!(m.list_macros().unwrap().is_empty());
+}
+
+#[test]
+fn binding_to_a_missing_macro_is_refused() {
+    for sector in [7, 1, 9] {
+        let mut m = mouse();
+        let err = bind_button_6_to(&mut m, sector).unwrap_err().to_string();
+        assert!(err.contains("no macro"), "{sector}: {err}");
+        assert!(sim(&mut m).writes_started.is_empty());
+    }
+    let mut m = mouse();
+    m.save_macro(&ctrl_c(), no_macro_backup).unwrap();
+    let base = m.read_profile(1).unwrap().settings();
+    let mut wanted = base.clone();
+    wanted.buttons[5] = Binding::Macro { sector: 6, offset: 0x31 };
+    assert!(m.save_settings(1, &base, &wanted, no_backup).unwrap_err().to_string().contains("offset 49"));
+}
+
+#[test]
+fn a_macro_backup_restores_only_into_an_empty_or_our_sector() {
+    let mut m = mouse();
+    let saved = m.save_macro(&ctrl_c(), no_macro_backup).unwrap();
+    let id = saved.id.unwrap();
+    let old = sim(&mut m).sectors[&id].clone();
+    m.save_macro(&Macro { name: "Renamed".into(), ..saved }, no_macro_backup).unwrap();
+
+    // Restoring the older copy brings the old name back, after a backup.
+    let mut log = Vec::new();
+    m.restore_macro(id, &old, keep(&mut log)).unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(m.list_macros().unwrap()[0].name, "Copy");
+
+    // Never into foreign data, never foreign bytes, never a profile sector.
+    sim(&mut m).sectors.insert(7, vec![0x12; 256]);
+    assert!(matches!(m.restore_macro(7, &old, no_macro_backup), Err(Error::Refused(_))));
+    assert!(matches!(m.restore_macro(8, &[0x12; 256], no_macro_backup), Err(Error::Refused(_))));
+    assert!(matches!(m.restore_macro(1, &old, no_macro_backup), Err(Error::Refused(_))));
+    assert!(m.restore_macro(8, &[0xFF; 10], no_macro_backup).is_err());
+
+    // Restoring an empty sector erases the macro, so not while a button runs it.
+    bind_button_6_to(&mut m, id).unwrap();
+    let err = m.restore_macro(id, &[0xFF; 256], no_macro_backup).unwrap_err().to_string();
+    assert!(err.contains("still runs"), "{err}");
+}
+
+#[test]
+fn a_sector_0_binding_is_not_a_macro() {
+    assert!(matches!(Binding::decode([0x00, 0x00, 0x00, 0x30]), Binding::Raw { .. }));
+    assert_eq!(Binding::decode([0x00, 0x06, 0x00, 0x30]), Binding::Macro { sector: 6, offset: 0x30 });
+}

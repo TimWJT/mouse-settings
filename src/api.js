@@ -2,7 +2,8 @@
 // (so the page can be previewed and tested without hardware).
 
 import sample from './sample-profile.json';
-import { clone, equal } from './model.js';
+import { clone, equal, macroProblems, MACRO_OFFSET } from './model.js';
+import { makeLiveApi } from './api-live.js';
 
 const tauri = typeof window !== 'undefined' && window.__TAURI_INTERNALS__;
 
@@ -12,15 +13,7 @@ function invoke(cmd, args) {
   return tauri.invoke(cmd, args);
 }
 
-const live = {
-  mouseInfo: () => invoke('mouse_info'),
-  readProfile: address => invoke('read_profile', { address }),
-  saveProfile: (address, base, settings) => invoke('save_profile', { address, base, settings }),
-  setOnboardMode: onboard => invoke('set_onboard_mode', { onboard }),
-  setCurrentProfile: address => invoke('set_current_profile', { address }),
-  listBackups: () => invoke('list_backups'),
-  restoreBackup: file => invoke('restore_backup', { file }),
-};
+const live = tauri ? makeLiveApi(invoke) : null;
 
 // ---- Preview: an in-memory mouse seeded with a real G502 HERO profile ----
 
@@ -28,11 +21,40 @@ const store = { 1: clone(sample), 2: clone(sample), 257: clone(sample) };
 let mode = 'onboard';
 let currentProfile = 1;
 const backups = [];
+// Macro sectors: above the 5 profile slots, below sector 16.
+const MACRO_SECTORS = [6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+let macros = [
+  {
+    id: 6, offset: MACRO_OFFSET, name: 'Quick Burst', mode: 'hold',
+    steps: [
+      { kind: 'mouseDown', button: 1 },
+      { kind: 'delay', ms: 35 },
+      { kind: 'mouseUp', button: 1 },
+      { kind: 'delay', ms: 45 },
+    ],
+  },
+  {
+    id: 7, offset: MACRO_OFFSET, name: 'Copy & Switch', mode: 'once',
+    steps: [
+      { kind: 'keyDown', modifiers: 1, code: 0x06 },
+      { kind: 'keyUp', modifiers: 1, code: 0x06 },
+      { kind: 'delay', ms: 60 },
+      { kind: 'keyDown', modifiers: 4, code: 0x2b },
+      { kind: 'keyUp', modifiers: 4, code: 0x2b },
+    ],
+  },
+];
+const macroBackups = [];
+function backupMacro(sector, old) {
+  let stamp = Math.floor(Date.now() / 1000);
+  while (macroBackups.some(x => x.file === `macro-${sector}-${stamp}.bin`)) stamp += 1;
+  macroBackups.unshift({ file: `macro-${sector}-${stamp}.bin`, sector, savedAt: stamp, name: old?.name ?? null, data: old ? clone(old) : null });
+}
 const wait = ms => new Promise(r => setTimeout(r, ms));
 
 const preview = {
   async mouseInfo() {
-    await wait(150);
+    await wait(120);
     return {
       name: 'G502 HERO (sample)',
       firmware: 'U1 27.03.B0016',
@@ -41,18 +63,18 @@ const preview = {
       description: { profileCount: 5, buttonCount: 11, sectorCount: 16, sectorSize: 256 },
       slots: [
         { address: 1, enabled: true, writable: true },
-        { address: 2, enabled: false, writable: true },
+        { address: 2, enabled: true, writable: true },
         { address: 257, enabled: true, writable: false },
       ],
       currentProfile,
     };
   },
   async readProfile(address) {
-    await wait(120);
+    await wait(90);
     return { address, settings: clone(store[address]), crcOk: true, raw: [] };
   },
   async saveProfile(address, base, settings) {
-    await wait(500);
+    await wait(350);
     if (!equal(store[address], base)) throw new Error('Nothing was written: the profile on the mouse changed since it was loaded.');
     if (equal(store[address], settings)) return { backupFile: null, bytesChanged: 0, reloaded: false };
     let stamp = Math.floor(Date.now() / 1000);
@@ -63,11 +85,11 @@ const preview = {
     return { backupFile: file, bytesChanged: 4, reloaded: true };
   },
   async setOnboardMode(onboard) {
-    await wait(100);
+    await wait(80);
     mode = onboard ? 'onboard' : 'host';
   },
   async setCurrentProfile(address) {
-    await wait(100);
+    await wait(80);
     currentProfile = address;
   },
   async listBackups() {
@@ -78,6 +100,57 @@ const preview = {
     if (!b) throw new Error(`${file} isn't a backup file`);
     return preview.saveProfile(b.address, store[b.address], b.data);
   },
+  async listMacros() {
+    await wait(60);
+    return clone(macros);
+  },
+  async saveMacro(m) {
+    await wait(150);
+    const problems = macroProblems(m);
+    if (problems.length) throw new Error(problems[0]);
+    let id = m.id;
+    if (id == null) {
+      id = MACRO_SECTORS.find(s => !macros.some(x => x.id === s));
+      if (id == null) throw new Error('Nothing was written: the mouse has no free space for another macro');
+    } else if (!macros.some(x => x.id === id)) {
+      throw new Error('Nothing was written: that macro is no longer on the mouse');
+    }
+    const saved = { ...clone(m), id, name: m.name.trim(), offset: MACRO_OFFSET };
+    const old = macros.find(x => x.id === id);
+    if (old && equal(old, saved)) return saved;
+    backupMacro(id, old);
+    macros = [...macros.filter(x => x.id !== id), saved].sort((a, b) => a.id - b.id);
+    return clone(saved);
+  },
+  async deleteMacro(id) {
+    await wait(120);
+    const old = macros.find(x => x.id === id);
+    if (!old) return;
+    for (const [addr, p] of Object.entries(store)) {
+      for (const list of ['buttons', 'gshiftButtons']) {
+        const i = p[list].findIndex(b => b.kind === 'macro' && b.sector === id);
+        if (i >= 0 && Number(addr) < 0x100) {
+          throw new Error(`Nothing was written: profile ${addr}'s ${list === 'buttons' ? '' : 'G-Shift '}button ${i + 1} still runs this macro. Change that button first`);
+        }
+      }
+    }
+    backupMacro(id, old);
+    macros = macros.filter(x => x.id !== id);
+  },
+  async listMacroBackups() {
+    return macroBackups.map(({ data, ...rest }) => rest);
+  },
+  async restoreMacroBackup(file) {
+    const b = macroBackups.find(x => x.file === file);
+    if (!b) throw new Error(`${file} isn't a macro backup`);
+    if (b.data) {
+      const cur = macros.find(x => x.id === b.sector);
+      backupMacro(b.sector, cur);
+      macros = [...macros.filter(x => x.id !== b.sector), clone(b.data)].sort((a, c) => a.id - c.id);
+    } else {
+      await preview.deleteMacro(b.sector);
+    }
+  },
 };
 
-export const api = tauri ? live : preview;
+export const api = live ?? preview;

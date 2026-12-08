@@ -1,0 +1,22 @@
+// The desktop app's API: one function per Rust command in src-tauri/src/main.rs.
+// Argument names are the Rust names in camelCase (Tauri's rule), e.g. `macro_def` -> `macroDef`.
+// Errors are never swallowed: the page must show the backend's refusals.
+// tests/api-contract.test.mjs checks every call here against main.rs.
+
+export function makeLiveApi(invoke) {
+  return {
+    mouseInfo: () => invoke('mouse_info'),
+    readProfile: address => invoke('read_profile', { address }),
+    saveProfile: (address, base, settings) => invoke('save_profile', { address, base, settings }),
+    setOnboardMode: onboard => invoke('set_onboard_mode', { onboard }),
+    setCurrentProfile: address => invoke('set_current_profile', { address }),
+    listBackups: () => invoke('list_backups'),
+    restoreBackup: file => invoke('restore_backup', { file }),
+    listMacros: () => invoke('list_macros'),
+    /** `macro.id` is null for a new macro; returns the macro as stored, with its id (its sector). */
+    saveMacro: macro => invoke('save_macro', { macroDef: macro }),
+    deleteMacro: id => invoke('delete_macro', { id }),
+    listMacroBackups: () => invoke('list_macro_backups'),
+    restoreMacroBackup: file => invoke('restore_macro_backup', { file }),
+  };
+}

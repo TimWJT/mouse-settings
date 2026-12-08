@@ -20,6 +20,8 @@ pub enum Error {
     Invalid(String),
     /// Something failed after a profile write started; the old profile is in `backup`.
     AfterWrite { cause: Box<Error>, backup: String },
+    /// Something failed after a macro sector write started; its old bytes are in `backup`.
+    MacroAfterWrite { cause: Box<Error>, backup: String },
 }
 
 impl Error {
@@ -27,7 +29,7 @@ impl Error {
     pub fn drops_connection(&self) -> bool {
         match self {
             Error::Connection(_) | Error::Timeout { .. } => true,
-            Error::AfterWrite { cause, .. } => cause.drops_connection(),
+            Error::AfterWrite { cause, .. } | Error::MacroAfterWrite { cause, .. } => cause.drops_connection(),
             _ => false,
         }
     }
@@ -70,6 +72,10 @@ impl fmt::Display for Error {
             Error::AfterWrite { cause, backup } => write!(
                 f,
                 "{cause} The profile may not have saved correctly. Your previous profile is backed up as {backup}: restore it from Backups."
+            ),
+            Error::MacroAfterWrite { cause, backup } => write!(
+                f,
+                "{cause} The macro may not have saved correctly. What was in its memory before is backed up as {backup}."
             ),
         }
     }
