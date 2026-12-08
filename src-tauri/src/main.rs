@@ -1,37 +1,67 @@
 //! Mouse Settings: an offline settings app for gaming mice. Currently supports the Logitech G502 HERO.
 //!
-//! It edits the mouse's onboard profiles over HID++ 2.0. Every save starts from the bytes
-//! on the mouse, changes only what the user changed, backs the old profile up first, and
-//! reads the result back. No network, no background service.
+//! **Software mode** (Windows, on by default): while the app runs it drives the mouse live,
+//! like G Hub (see `software.rs`). Edits go to the app's own settings file and apply at
+//! once; nothing is written to the mouse's memory. Closing the window keeps it running in
+//! the tray; Quit gives the mouse back to its onboard profiles.
+//!
+//! **Onboard mode** (software mode off, and other systems): it edits the mouse's onboard
+//! profiles over HID++ 2.0. Every save starts from the bytes on the mouse, changes only
+//! what the user changed, backs the old profile up first, and reads the result back.
+//! No network either way.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autostart;
 mod backup;
 mod device;
+mod engine;
 mod error;
 mod hidpp;
+mod input;
+mod live;
 mod macros;
 #[cfg(test)]
 mod mock;
 mod profile;
+mod software;
+#[cfg(test)]
+mod software_tests;
 #[cfg(test)]
 mod tests;
 mod worker;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 use serde::Serialize;
-use tauri::{Manager, State};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 
 use device::{MouseInfo, WriteReport};
 use error::Error;
 use macros::Macro;
 use profile::Settings;
-use worker::Worker;
+use software::{Emit, Soft, Status, Store};
+use worker::{Session, Worker};
 
 struct App {
     worker: Worker,
     backups: PathBuf,
+    /// The app's own settings file (software mode).
+    store_path: PathBuf,
+    emit: Emit,
+    /// Mirrors whether software mode is on, for the window and tray handlers.
+    software_on: Arc<AtomicBool>,
+}
+
+impl App {
+    fn new_soft(&self, store: Store) -> Soft {
+        Soft::new(self.store_path.clone(), self.backups.clone(), store, input::platform_sink(), self.emit.clone())
+    }
 }
 
 #[derive(Serialize)]
@@ -44,20 +74,31 @@ struct ProfileView {
     raw: Vec<u8>,
 }
 
+fn view(address: u16, image: profile::ProfileImage) -> ProfileView {
+    ProfileView { address, settings: image.settings(), crc_ok: image.crc_ok(), raw: image.bytes().to_vec() }
+}
+
 #[tauri::command]
 async fn mouse_info(app: State<'_, App>) -> Result<MouseInfo, String> {
-    Ok(app.worker.run(|m| m.info()).await?)
+    Ok(app
+        .worker
+        .run_with(|m, soft| {
+            let mut info = m.info()?;
+            if let Some(s) = soft {
+                s.overlay(&mut info);
+            }
+            Ok(info)
+        })
+        .await?)
 }
 
 #[tauri::command]
 async fn read_profile(app: State<'_, App>, address: u16) -> Result<ProfileView, String> {
-    let image = app.worker.run(move |m| m.read_profile(address)).await?;
-    Ok(ProfileView {
-        address,
-        settings: image.settings(),
-        crc_ok: image.crc_ok(),
-        raw: image.bytes().to_vec(),
-    })
+    let image = app
+        .worker
+        .soft_or_mouse(move |s, _| s.read_profile(address), move |m| m.read_profile(address))
+        .await?;
+    Ok(view(address, image))
 }
 
 #[tauri::command]
@@ -70,18 +111,73 @@ async fn save_profile(
     let dir = app.backups.clone();
     Ok(app
         .worker
-        .run(move |m| m.save_settings(address, &base, &settings, |old| backup::save(&dir, address, old)))
+        .soft_or_mouse(
+            {
+                let (base, settings) = (base.clone(), settings.clone());
+                move |s, m| {
+                    let report = s.save_profile(address, &base, &settings)?;
+                    if let Some(m) = m {
+                        s.apply_quietly(m);
+                    }
+                    Ok(report)
+                }
+            },
+            move |m| m.save_settings(address, &base, &settings, |old| backup::save(&dir, address, old)),
+        )
         .await?)
 }
 
 #[tauri::command]
 async fn set_onboard_mode(app: State<'_, App>, onboard: bool) -> Result<(), String> {
-    Ok(app.worker.run(move |m| m.set_mode(onboard)).await?)
+    Ok(app
+        .worker
+        .run_with(move |m, soft| match soft {
+            Some(_) => Err(Error::Refused(
+                "software mode is on, so the app controls the mouse while it runs. Turn software mode off first".into(),
+            )),
+            None => m.set_mode(onboard),
+        })
+        .await?)
 }
 
 #[tauri::command]
 async fn set_current_profile(app: State<'_, App>, address: u16) -> Result<(), String> {
-    Ok(app.worker.run(move |m| m.set_current_profile(address)).await?)
+    Ok(app
+        .worker
+        .soft_or_mouse(
+            move |s, m| {
+                s.set_active(address)?;
+                if let Some(m) = m {
+                    s.apply_quietly(m);
+                }
+                Ok(())
+            },
+            move |m| m.set_current_profile(address),
+        )
+        .await?)
+}
+
+/// Backs up every profile in use (onboard: from the mouse; software mode: the app's own).
+/// Returns the backup files.
+#[tauri::command]
+async fn backup_all_profiles(app: State<'_, App>) -> Result<Vec<String>, String> {
+    let dir = app.backups.clone();
+    Ok(app
+        .worker
+        .soft_or_mouse(|s, _| s.backup_all(), move |m| m.backup_all(|a, image| backup::save(&dir, a, image)))
+        .await?)
+}
+
+/// Whether the app starts (hidden in the tray) when you sign in to Windows.
+#[tauri::command]
+fn autostart_status() -> bool {
+    autostart::enabled()
+}
+
+#[tauri::command]
+fn set_autostart(enabled: bool) -> Result<bool, String> {
+    autostart::set(enabled)?;
+    Ok(autostart::enabled())
 }
 
 #[tauri::command]
@@ -89,21 +185,35 @@ fn list_backups(app: State<'_, App>) -> Vec<backup::BackupEntry> {
     backup::list(&app.backups)
 }
 
+/// Onboard mode: writes the backup back to the mouse. Software mode: loads it into the
+/// app's profile with the same number.
 #[tauri::command]
 async fn restore_backup(app: State<'_, App>, file: String) -> Result<WriteReport, String> {
     let dir = app.backups.clone();
     let (address, image) = backup::load(&dir, &file)?;
     Ok(app
         .worker
-        .run(move |m| m.write_profile(address, &image, |old| backup::save(&dir, address, old)))
+        .soft_or_mouse(
+            move |s, m| {
+                let report = s.restore_profile(address, &image)?;
+                if let Some(m) = m {
+                    s.apply_quietly(m);
+                }
+                Ok(report)
+            },
+            move |m| m.write_profile(address, &image, |old| backup::save(&dir, address, old)),
+        )
         .await?)
 }
 
-/// Macros this app saved on the mouse. Each `id` is a sector; bind a button to one with
-/// `{ kind: "macro", sector: id, offset }`.
+/// Macros (onboard: those this app saved on the mouse, `id` = sector; software mode: the
+/// app's own). Bind a button to one with `{ kind: "macro", sector: id, offset }`.
 #[tauri::command]
 async fn list_macros(app: State<'_, App>) -> Result<Vec<Macro>, String> {
-    Ok(app.worker.run(|m| m.list_macros()).await?)
+    Ok(app
+        .worker
+        .soft_or_mouse(|s, _| Ok(s.list_macros()), |m| m.list_macros())
+        .await?)
 }
 
 /// Saves `macroDef` (`id: null` for a new one) and returns it as stored, with its `id`.
@@ -112,7 +222,13 @@ async fn save_macro(app: State<'_, App>, macro_def: Macro) -> Result<Macro, Stri
     let dir = app.backups.clone();
     Ok(app
         .worker
-        .run(move |m| m.save_macro(&macro_def, |sector, old| backup::save_macro_sector(&dir, sector, old)))
+        .soft_or_mouse(
+            {
+                let def = macro_def.clone();
+                move |s, _| s.save_macro(&def)
+            },
+            move |m| m.save_macro(&macro_def, |sector, old| backup::save_macro_sector(&dir, sector, old)),
+        )
         .await?)
 }
 
@@ -123,7 +239,10 @@ async fn delete_macro(app: State<'_, App>, id: u16) -> Result<Option<String>, St
     let dir = app.backups.clone();
     Ok(app
         .worker
-        .run(move |m| m.delete_macro(id, |sector, old| backup::save_macro_sector(&dir, sector, old)))
+        .soft_or_mouse(
+            move |s, _| s.delete_macro(id),
+            move |m| m.delete_macro(id, |sector, old| backup::save_macro_sector(&dir, sector, old)),
+        )
         .await?)
 }
 
@@ -132,27 +251,194 @@ fn list_macro_backups(app: State<'_, App>) -> Vec<backup::MacroBackupEntry> {
     backup::list_macros(&app.backups)
 }
 
-/// Puts a macro backup back into its sector (the sector's current bytes are backed up first).
+/// Puts a macro backup back (onboard: into its sector, whose current bytes are backed up first).
 #[tauri::command]
 async fn restore_macro_backup(app: State<'_, App>, file: String) -> Result<(), String> {
     let dir = app.backups.clone();
     let (sector, bytes) = backup::load_macro(&dir, &file)?;
     Ok(app
         .worker
-        .run(move |m| m.restore_macro(sector, &bytes, |s, old| backup::save_macro_sector(&dir, s, old)))
+        .soft_or_mouse(
+            {
+                let bytes = bytes.clone();
+                move |s, _| s.restore_macro(sector, &bytes)
+            },
+            move |m| m.restore_macro(sector, &bytes, |s, old| backup::save_macro_sector(&dir, s, old)),
+        )
         .await?)
 }
 
-fn open_mouse()-> Result<Box<dyn hidpp::Transport>, Error> {
+/// Whether software mode is on, controlling the mouse right now, and its last problem.
+#[tauri::command]
+async fn software_status(app: State<'_, App>) -> Result<Status, String> {
+    Ok(app.worker.session(|s| Ok(status_of(s))).await?)
+}
+
+fn status_of(s: &Session) -> Status {
+    s.soft.as_ref().map(|x| x.status()).unwrap_or(Status {
+        enabled: false,
+        armed: false,
+        last_error: None,
+        supported: cfg!(windows),
+    })
+}
+
+/// Turns software mode on or off (off gives the mouse back to its onboard profiles).
+#[tauri::command]
+async fn set_software_mode(app: State<'_, App>, handle: AppHandle, enabled: bool) -> Result<Status, String> {
+    let soft = enabled.then(|| app.new_soft(Store::load(&app.store_path)));
+    let status = app.worker.session(move |s| switch_software(s, soft)).await?;
+    app.software_on.store(status.enabled, Ordering::SeqCst);
+    (app.emit)("software-status", serde_json::json!(status));
+    let _ = soft_item_sync(&handle, status.enabled);
+    Ok(status)
+}
+
+/// Turns software mode on (`Some`) or off (`None`) inside the worker.
+fn switch_software(s: &mut Session, soft: Option<Soft>) -> Result<Status, Error> {
+    match soft {
+        Some(mut new) => {
+            if !cfg!(windows) {
+                return Err(Error::Refused("software mode only works on Windows for now".into()));
+            }
+            if s.soft.is_none() {
+                new.save_enabled(true)?;
+                s.soft = Some(new);
+            }
+        }
+        None => {
+            if let Some(soft) = s.soft.as_mut() {
+                soft.save_enabled(false)?;
+            }
+            s.stop_software()?;
+        }
+    }
+    Ok(status_of(s))
+}
+
+/// Software mode: how many of the app's profiles 1–5 are in use.
+#[tauri::command]
+async fn set_profile_count(app: State<'_, App>, count: u8) -> Result<(), String> {
+    Ok(app
+        .worker
+        .soft_or_mouse(
+            move |s, m| {
+                s.set_profile_count(count)?;
+                if let Some(m) = m {
+                    s.apply_quietly(m);
+                }
+                Ok(())
+            },
+            |_| Err(Error::Refused("changing the number of profiles needs software mode".into())),
+        )
+        .await?)
+}
+
+fn open_mouse() -> Result<Box<dyn hidpp::Transport>, Error> {
     hidpp::transport::open_g502()
 }
 
+fn show_window(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
+fn build_tray(app: &tauri::App, software_on: bool) -> tauri::Result<()> {
+    let open = MenuItem::with_id(app, "open", "Open Mouse Settings", true, None::<&str>)?;
+    let soft = CheckMenuItem::with_id(app, "software", "Software mode", cfg!(windows), software_on, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit (mouse goes back to its own profiles)", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &soft, &quit])?;
+    let mut tray = TrayIconBuilder::with_id("main")
+        .tooltip("Mouse Settings")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(move |app, event| match event.id.as_ref() {
+            "open" => show_window(app),
+            "quit" => app.exit(0),
+            "software" => {
+                let state = app.state::<App>();
+                let on = !state.software_on.load(Ordering::SeqCst);
+                let soft = on.then(|| state.new_soft(Store::load(&state.store_path)));
+                let status = state
+                    .worker
+                    .session_blocking(Duration::from_secs(5), move |s| switch_software(s, soft))
+                    .and_then(|r| r.ok());
+                if let Some(status) = status {
+                    state.software_on.store(status.enabled, Ordering::SeqCst);
+                    let _ = app.emit("software-status", serde_json::json!(status));
+                }
+                let _ = soft_item_sync(app, state.software_on.load(Ordering::SeqCst));
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                show_window(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        tray = tray.icon(icon.clone());
+    }
+    tray.build(app)?;
+    Ok(())
+}
+
+/// Keeps the tray's tick in step after a toggle (the menu flips it itself on click, but a
+/// refused change must flip it back).
+fn soft_item_sync(app: &AppHandle, on: bool) -> tauri::Result<()> {
+    if let Some(tray) = app.tray_by_id("main") {
+        let open = MenuItem::with_id(app, "open", "Open Mouse Settings", true, None::<&str>)?;
+        let soft = CheckMenuItem::with_id(app, "software", "Software mode", cfg!(windows), on, None::<&str>)?;
+        let quit = MenuItem::with_id(app, "quit", "Quit (mouse goes back to its own profiles)", true, None::<&str>)?;
+        tray.set_menu(Some(Menu::with_items(app, &[&open, &soft, &quit])?))?;
+    }
+    Ok(())
+}
+
 fn main() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_window(app)))
         .setup(|app| {
-            let backups = app.path().app_data_dir()?.join("backups");
-            app.manage(App { worker: Worker::spawn(open_mouse), backups });
+            let data = app.path().app_data_dir()?;
+            let backups = data.join("backups");
+            let store_path = data.join("software.json");
+            let handle = app.handle().clone();
+            let emit: Emit = Arc::new(move |name, payload| {
+                let _ = handle.emit(name, payload);
+            });
+            let store = Store::load(&store_path);
+            let on = cfg!(windows) && store.software_mode;
+            let soft = on.then(|| {
+                Soft::new(store_path.clone(), backups.clone(), store, input::platform_sink(), emit.clone())
+            });
+            let state = App {
+                worker: Worker::spawn(open_mouse, soft),
+                backups,
+                store_path,
+                emit,
+                software_on: Arc::new(AtomicBool::new(on)),
+            };
+            app.manage(state);
+            build_tray(app, on)?;
+            // Started by "Start with Windows": stay in the tray (software mode keeps running).
+            if on && autostart::started_hidden() {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.hide();
+                }
+            }
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            // In software mode the app must keep running: closing the window hides it.
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if window.state::<App>().software_on.load(Ordering::SeqCst) {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             mouse_info,
@@ -161,13 +447,27 @@ fn main() {
             set_onboard_mode,
             set_current_profile,
             list_backups,
+            backup_all_profiles,
             restore_backup,
             list_macros,
             save_macro,
             delete_macro,
             list_macro_backups,
             restore_macro_backup,
+            software_status,
+            set_software_mode,
+            set_profile_count,
+            autostart_status,
+            set_autostart,
         ])
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .expect("failed to start Mouse Settings");
+
+    app.run(|app, event| {
+        if let RunEvent::Exit = event {
+            // Give the mouse back to its onboard profiles before the process ends.
+            let state = app.state::<App>();
+            let _ = state.worker.session_blocking(Duration::from_secs(3), |s| s.stop_software());
+        }
+    });
 }

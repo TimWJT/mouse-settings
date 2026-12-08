@@ -116,9 +116,35 @@ fn run<T: Transport>(h: &mut Hidpp<T>) -> Result<(), Error> {
     }
 
     if ids.contains(&BUTTON_SPY) {
-        // getNbButtons only. startSpy (which changes behaviour) is never called.
+        // getNbButtons and getButtonMap only. startSpy / setButtonMap are never called.
         let r = h.call(BUTTON_SPY, 0, &[])?;
         println!("\n== Mouse button spy (0x8110): buttons = {} (raw {}) ==", r[0], hex(&r[..4]));
+        let map = h.call(BUTTON_SPY, 3, &[])?;
+        println!("  button map (HID button each slot sends in host mode): {}", hex(&map[..r[0].min(16) as usize]));
+    }
+
+    if ids.contains(&0x8070) {
+        // getInfo, getZoneInfo, getZoneEffectInfo, getSwControl: reads only.
+        let zones = h.call(0x8070, 0, &[])?[0];
+        println!("\n== Colour LED effects (0x8070): {zones} zones ==");
+        for z in 0..zones {
+            let info = h.call(0x8070, 1, &[z])?;
+            let mut effects = Vec::new();
+            for i in 0..info[3] {
+                let e = h.call(0x8070, 2, &[z, i])?;
+                effects.push(format!("{i}:{:#06X}", u16::from_be_bytes([e[2], e[3]])));
+            }
+            println!(
+                "  zone {z}: location {:#06X}, effects [{}] (raw {})",
+                u16::from_be_bytes([info[1], info[2]]),
+                effects.join(" "),
+                hex(&info[..5])
+            );
+        }
+        match h.call(0x8070, 7, &[]) {
+            Ok(r) => println!("  getSwControl: {} (0 firmware, 1 software)", r[0]),
+            Err(e) => println!("  getSwControl: {e}"),
+        }
     }
 
     if ids.contains(&ADJUSTABLE_DPI) {

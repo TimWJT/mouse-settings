@@ -15,6 +15,22 @@ function invoke(cmd, args) {
 
 const live = tauri ? makeLiveApi(invoke) : null;
 
+/**
+ * Listens for an event from the desktop app; returns a function that stops listening.
+ * Events (software mode): `mouse-button-pressed` `{ slot }` (0-based button, as in the
+ * button list), `dpi-changed` `{ dpi, stage }`, `profile-changed` `{ address }`,
+ * `software-status` `{ enabled, armed, lastError, supported }`. Does nothing in preview.
+ */
+export function listen(event, handler) {
+  if (!tauri) return () => {};
+  const id = tauri.transformCallback(e => handler(e.payload));
+  const ready = invoke('plugin:event|listen', { event, target: { kind: 'Any' }, handler: id });
+  return () => {
+    ready.then(eventId => invoke('plugin:event|unlisten', { event, eventId })).catch(() => {});
+    tauri.unregisterCallback?.(id);
+  };
+}
+
 // ---- Preview: an in-memory mouse seeded with a real G502 HERO profile ----
 
 const store = { 1: clone(sample), 2: clone(sample), 257: clone(sample) };
@@ -141,6 +157,33 @@ const preview = {
   },
   async listMacroBackups() {
     return macroBackups.map(({ data, ...rest }) => rest);
+  },
+  async softwareStatus() {
+    return { enabled: false, armed: false, lastError: null, supported: false };
+  },
+  async setSoftwareMode() {
+    throw new Error('Software mode needs the desktop app.');
+  },
+  async setProfileCount() {
+    throw new Error('Changing the number of profiles needs software mode in the desktop app.');
+  },
+  async backupAllProfiles() {
+    await wait(120);
+    const files = [];
+    for (const address of [1, 2]) {
+      let stamp = Math.floor(Date.now() / 1000);
+      while (backups.some(x => x.file === `profile-${address}-${stamp}.bin`)) stamp += 1;
+      const file = `profile-${address}-${stamp}.bin`;
+      backups.unshift({ file, address, savedAt: stamp, data: clone(store[address]) });
+      files.push(file);
+    }
+    return files;
+  },
+  async autostartStatus() {
+    return false;
+  },
+  async setAutostart() {
+    throw new Error('Start with Windows needs the desktop app.');
   },
   async restoreMacroBackup(file) {
     const b = macroBackups.find(x => x.file === file);

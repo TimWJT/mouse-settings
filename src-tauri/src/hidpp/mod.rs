@@ -5,7 +5,7 @@
 
 pub mod transport;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::error::Error;
@@ -21,6 +21,8 @@ pub const PARAMS_LEN: usize = REPORT_LEN - 4;
 pub type Params = [u8; PARAMS_LEN];
 
 const REPLY_TIMEOUT: Duration = Duration::from_millis(1000);
+/// Most notifications kept while nobody has handled them yet.
+const EVENTS_MAX: usize = 256;
 
 pub const FEATURE_ROOT: u16 = 0x0000;
 
@@ -38,22 +40,57 @@ pub fn build_request(index: u8, function: u8, params: &[u8]) -> Report {
 pub struct Hidpp<T: Transport> {
     transport: T,
     features: HashMap<u16, u8>,
+    /// Notifications (software id 0) that arrived while waiting for replies, kept only
+    /// while `listening` (software mode needs the button events; otherwise they're noise).
+    events: VecDeque<Report>,
+    pub listening: bool,
+}
+
+/// True for a device-initiated notification (software id 0), such as a button event.
+pub fn is_notification(r: &Report) -> bool {
+    (r[0] == REPORT_ID_LONG || r[0] == REPORT_ID_SHORT) && r[1] == DEVICE_WIRED && r[2] != 0xFF && r[2] != 0x8F && r[3] & 0x0F == 0
 }
 
 impl<T: Transport> Hidpp<T> {
     pub fn new(transport: T) -> Self {
-        Hidpp { transport, features: HashMap::from([(FEATURE_ROOT, 0)]) }
+        Hidpp { transport, features: HashMap::from([(FEATURE_ROOT, 0)]), events: VecDeque::new(), listening: false }
     }
 
-    /// Throws away input reports that arrived since the last command
-    /// (button notifications, late replies to a request that timed out).
+    fn keep_if_event(&mut self, r: &Report) {
+        if self.listening && is_notification(r) {
+            if self.events.len() >= EVENTS_MAX {
+                self.events.pop_front();
+            }
+            self.events.push_back(*r);
+        }
+    }
+
+    /// Throws away input reports that arrived since the last command (late replies to a
+    /// request that timed out). Notifications are kept while `listening`.
     pub fn drain(&mut self) -> Result<(), Error> {
         for _ in 0..64 {
-            if self.transport.read(0)?.is_none() {
-                break;
+            match self.transport.read(0)? {
+                Some(r) => self.keep_if_event(&r),
+                None => break,
             }
         }
         Ok(())
+    }
+
+    /// The next notification: a kept one first, else waits up to `timeout_ms` for one.
+    pub fn next_event(&mut self, timeout_ms: i32) -> Result<Option<Report>, Error> {
+        if let Some(r) = self.events.pop_front() {
+            return Ok(Some(r));
+        }
+        match self.transport.read(timeout_ms)? {
+            Some(r) if is_notification(&r) => Ok(Some(r)),
+            _ => Ok(None),
+        }
+    }
+
+    /// The feature index already looked up for `feature`, if any (no I/O).
+    pub fn cached_index(&self, feature: u16) -> Option<u8> {
+        self.features.get(&feature).copied()
     }
 
     /// Sends one request to a feature *index* and returns the 16 reply parameter bytes.
@@ -79,6 +116,7 @@ impl<T: Transport> Hidpp<T> {
                 return Err(Error::Device { feature, function, code: r[5] });
             }
             // Anything else is a notification or someone else's reply: keep waiting.
+            self.keep_if_event(&r);
         }
     }
 

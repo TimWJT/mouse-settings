@@ -37,6 +37,8 @@ pub enum Mode {
     Onboard,
     /// Software (G Hub) is driving the mouse; onboard profiles are ignored.
     Host,
+    /// This app is driving the mouse live (host mode, see `software.rs`).
+    Software,
     Unknown,
 }
 
@@ -331,6 +333,20 @@ impl<T: Transport> Mouse<T> {
             }
         }
         self.write_profile_checked(address, &current, &new, backup)
+    }
+
+    /// Backs up every enabled profile the app may write (the page's "Backup All") with
+    /// `backup`, and returns the files. Read-only on the mouse.
+    pub fn backup_all(&mut self, mut backup: impl FnMut(u16, &ProfileImage) -> Result<String, Error>) -> Result<Vec<String>, Error> {
+        let mut files = Vec::new();
+        for slot in self.checked_directory()?.into_iter().filter(|s| s.writable && s.enabled) {
+            let image = self.read_profile(slot.address)?;
+            if !image.crc_ok() {
+                return Err(Error::Refused(format!("profile {} fails its checksum, so it wasn't backed up", slot.address)));
+            }
+            files.push(backup(slot.address, &image)?);
+        }
+        Ok(files)
     }
 
     /// The `getDescription` macro format byte.

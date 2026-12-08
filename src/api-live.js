@@ -18,5 +18,17 @@ export function makeLiveApi(invoke) {
     deleteMacro: id => invoke('delete_macro', { id }),
     listMacroBackups: () => invoke('list_macro_backups'),
     restoreMacroBackup: file => invoke('restore_macro_backup', { file }),
+    /** Software mode: `{ enabled, armed, lastError, supported }`. */
+    softwareStatus: () => invoke('software_status'),
+    /** Turns software mode on/off (off = the mouse runs its onboard profiles). Returns the status. */
+    setSoftwareMode: enabled => invoke('set_software_mode', { enabled }),
+    /** Software mode: how many of profiles 1–5 are in use. */
+    setProfileCount: count => invoke('set_profile_count', { count }),
+    /** Backs up every profile in use in one go; returns the backup file names. */
+    backupAllProfiles: () => invoke('backup_all_profiles'),
+    /** Windows: whether the app starts (hidden in the tray) at sign-in. */
+    autostartStatus: () => invoke('autostart_status'),
+    /** Turns "Start with Windows" on/off; returns the new state. */
+    setAutostart: enabled => invoke('set_autostart', { enabled }),
   };
 }

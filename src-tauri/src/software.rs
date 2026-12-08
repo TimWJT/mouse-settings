@@ -1,0 +1,682 @@
+//! Software mode (like G Hub): while the app runs, the mouse is in host mode and the app
+//! applies the settings live and runs buttons and macros itself. Nothing is written to the
+//! mouse's onboard memory; when the app quits the mouse goes back to its own profiles.
+//!
+//! Settings live in the app's own file (`software.json`): five profiles stored as 256-byte
+//! profile images (first copied from the mouse, so unknown bytes and bindings survive, and
+//! a later "Save to mouse" can write them as they are) plus the macros.
+//!
+//! On (re)connect: host mode → button map (mouse-handled vs app-handled buttons) → button
+//! spy on → LEDs to software → DPI, report rate and lighting. A replug puts the mouse back
+//! in onboard mode, so the worker re-arms whenever the connection drops or `getMode` says
+//! onboard.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::backup;
+use crate::device::{Mode, Mouse, MouseInfo, Slot, WriteReport};
+use crate::engine::{Action, Engine, Input};
+use crate::error::Error;
+use crate::hidpp::Transport;
+use crate::input::{InputSink, Runner};
+use crate::macros::{self, Macro};
+use crate::profile::{Binding, ProfileImage, Settings, PROFILE_LEN};
+
+/// Profile addresses software mode offers (the page's "profiles 1–5").
+pub const ADDRESSES: [u16; 5] = [1, 2, 3, 4, 5];
+/// Ids given to macros, the same range onboard macro sectors use, so bindings stay valid
+/// for a later "Save to mouse".
+const MACRO_IDS: std::ops::RangeInclusive<u16> = 6..=255;
+/// Wait between connection attempts while the mouse is missing.
+pub const RETRY: Duration = Duration::from_secs(2);
+/// Tilt held: first repeat after this, then every `SCROLL_EVERY`.
+const SCROLL_DELAY: Duration = Duration::from_millis(350);
+const SCROLL_EVERY: Duration = Duration::from_millis(60);
+/// How often to check the mouse is still in host mode.
+const MODE_CHECK: Duration = Duration::from_secs(3);
+
+pub type Emit = Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;
+
+/// The app's own settings file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Store {
+    pub software_mode: bool,
+    /// How many of `ADDRESSES` are in use (1..=5). 0 until copied from the mouse.
+    pub profile_count: u8,
+    pub active: u16,
+    /// Address → 256-byte profile image, hex.
+    pub profiles: BTreeMap<u16, String>,
+    pub macros: Vec<Macro>,
+}
+
+impl Default for Store {
+    fn default() -> Self {
+        Store { software_mode: true, profile_count: 0, active: 1, profiles: BTreeMap::new(), macros: Vec::new() }
+    }
+}
+
+fn to_hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn from_hex(s: &str) -> Option<Vec<u8>> {
+    (s.len() % 2 == 0)
+        .then(|| (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect())
+        .flatten()
+}
+
+impl Store {
+    pub fn load(path: &Path) -> Store {
+        fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    /// Writes the file through a temporary one, so a crash can't leave half a file.
+    pub fn save(&self, path: &Path) -> Result<(), Error> {
+        let fail = |e: std::io::Error| Error::Invalid(format!("Couldn't save the app's settings file ({e})"));
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).map_err(fail)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        let text = serde_json::to_vec_pretty(self).map_err(|e| Error::Invalid(e.to_string()))?;
+        fs::write(&tmp, text).map_err(fail)?;
+        fs::rename(&tmp, path).map_err(fail)
+    }
+}
+
+pub struct Soft {
+    path: PathBuf,
+    backups: PathBuf,
+    pub store: Store,
+    images: BTreeMap<u16, ProfileImage>,
+    engine: Engine,
+    runner: Runner,
+    emit: Emit,
+    pub armed: bool,
+    /// The button map the mouse had before this app changed it, put back on exit.
+    orig_map: Option<Vec<u8>>,
+    /// Effect ids per lighting zone (index = effect index), from the mouse.
+    leds: Vec<Vec<u16>>,
+    applied: Option<Settings>,
+    applied_dpi: Option<u16>,
+    pub last_error: Option<String>,
+    last_attempt: Option<Instant>,
+    last_mode_check: Instant,
+    /// Set when arming was refused (not a lost connection): no more automatic retries
+    /// until the mouse is replugged or software mode is turned off and on.
+    pub gave_up: bool,
+    /// A held tilt: (slot, clicks, next repeat).
+    scrolling: Option<(usize, i32, Instant)>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    pub enabled: bool,
+    pub armed: bool,
+    pub last_error: Option<String>,
+    pub supported: bool,
+}
+
+impl Soft {
+    pub fn new(path: PathBuf, backups: PathBuf, store: Store, sink: Arc<dyn InputSink>, emit: Emit) -> Soft {
+        let images = store
+            .profiles
+            .iter()
+            .filter_map(|(&a, hex)| Some((a, ProfileImage::from_bytes(&from_hex(hex)?).ok()?)))
+            .collect();
+        let mut soft = Soft {
+            path,
+            backups,
+            store,
+            images,
+            engine: Engine::default(),
+            runner: Runner::new(sink),
+            emit,
+            armed: false,
+            orig_map: None,
+            leds: Vec::new(),
+            applied: None,
+            applied_dpi: None,
+            last_error: None,
+            last_attempt: None,
+            last_mode_check: Instant::now(),
+            gave_up: false,
+            scrolling: None,
+        };
+        soft.engine.set_macros(&soft.store.macros);
+        if let Some(s) = soft.active_settings() {
+            soft.engine.set_settings(s, true);
+        }
+        soft
+    }
+
+    pub fn status(&self) -> Status {
+        Status { enabled: true, armed: self.armed, last_error: self.last_error.clone(), supported: cfg!(windows) }
+    }
+
+    fn emit_status(&self) {
+        (self.emit)("software-status", json!(self.status()));
+    }
+
+    /// Records a problem and tells the page (only when it's a new one, so a mouse that
+    /// stays unplugged doesn't send the same status every retry).
+    pub fn fail(&mut self, e: &Error) {
+        let msg = e.to_string();
+        if self.last_error.as_deref() != Some(msg.as_str()) {
+            self.last_error = Some(msg);
+            self.emit_status();
+        }
+    }
+
+    /// Stops the macros on `slots` (their binding or macro changed, so their button might
+    /// no longer stop them).
+    fn stop_slots(&mut self, slots: impl IntoIterator<Item = usize>) {
+        for slot in slots {
+            self.runner.stop(slot);
+            self.engine.clear_toggle(slot);
+        }
+    }
+
+    /// Buttons of the active profile (either layer) bound to macro `id`.
+    fn slots_running(&self, id: u16) -> Vec<usize> {
+        let Some(s) = self.engine.settings() else { return Vec::new() };
+        (0..s.buttons.len().max(s.gshift_buttons.len()))
+            .filter(|&i| {
+                [s.buttons.get(i), s.gshift_buttons.get(i)]
+                    .into_iter()
+                    .flatten()
+                    .any(|b| matches!(b, Binding::Macro { sector, .. } if *sector == id))
+            })
+            .collect()
+    }
+
+    pub fn seeded(&self) -> bool {
+        !self.images.is_empty()
+    }
+
+    fn active_settings(&self) -> Option<Settings> {
+        self.images.get(&self.store.active).map(|i| i.settings())
+    }
+
+    fn persist(&mut self) -> Result<(), Error> {
+        self.store.profiles = self.images.iter().map(|(&a, i)| (a, to_hex(i.bytes()))).collect();
+        self.store.save(&self.path)
+    }
+
+    /// True when it's time to try connecting again.
+    pub fn due(&mut self) -> bool {
+        let due = !self.gave_up && self.last_attempt.map_or(true, |t| t.elapsed() >= RETRY);
+        if due {
+            self.last_attempt = Some(Instant::now());
+        }
+        due
+    }
+
+    /// First run: copies the mouse's profiles and this app's onboard macros. Read-only.
+    fn seed<T: Transport>(&mut self, m: &mut Mouse<T>) -> Result<(), Error> {
+        let info = m.info()?;
+        let mut images = BTreeMap::new();
+        let mut enabled = 0u8;
+        for slot in info.slots.iter().filter(|s| s.writable && ADDRESSES.contains(&s.address)) {
+            let image = m.read_profile(slot.address)?;
+            if image.crc_ok() {
+                images.insert(slot.address, image);
+                enabled += slot.enabled as u8;
+            }
+        }
+        // Empty slots start as a copy of the first good profile (or a factory one).
+        let template = match images.values().next() {
+            Some(i) => *i,
+            None => {
+                let rom = info.slots.iter().find(|s| !s.writable).ok_or_else(|| {
+                    Error::Refused("the mouse has no readable profile to start from".into())
+                })?;
+                let image = m.read_profile(rom.address)?;
+                if !image.crc_ok() {
+                    return Err(Error::Refused("the mouse's profiles fail their checksums".into()));
+                }
+                image
+            }
+        };
+        for a in ADDRESSES {
+            images.entry(a).or_insert(template);
+        }
+        self.images = images;
+        self.store.profile_count = enabled.clamp(1, ADDRESSES.len() as u8);
+        self.store.active = if ADDRESSES.contains(&info.current_profile) { info.current_profile } else { 1 };
+        if self.store.active > self.store.profile_count as u16 {
+            self.store.active = 1;
+        }
+        self.store.macros = m.list_macros().unwrap_or_default();
+        self.engine.set_macros(&self.store.macros);
+        self.engine.set_settings(self.active_settings().unwrap_or_else(|| template.settings()), true);
+        self.persist()
+    }
+
+    /// Takes control of the mouse: host mode, button map and spy, LEDs, then all settings.
+    pub fn arm<T: Transport>(&mut self, m: &mut Mouse<T>) -> Result<(), Error> {
+        self.last_error = None;
+        if !self.seeded() {
+            self.seed(m)?;
+        }
+        m.hidpp.listening = true;
+        m.set_mode(false)?;
+        let count = m.spy_button_count()?;
+        if self.orig_map.is_none() {
+            self.orig_map = Some(m.spy_map(count)?);
+        }
+        m.start_spy()?;
+        // Lighting is optional: a failure here leaves the LEDs as they were.
+        match m.led_effects() {
+            Ok(l) => self.leds = l,
+            Err(e) if e.drops_connection() => return Err(e),
+            Err(e) => self.last_error = Some(format!("Lighting can't be changed live: {e}")),
+        }
+        if let Err(e) = m.led_software_control(true) {
+            if e.drops_connection() {
+                return Err(e);
+            }
+        }
+        self.engine.reset_held();
+        self.applied = None;
+        self.applied_dpi = None;
+        self.armed = true;
+        self.last_mode_check = Instant::now();
+        self.apply(m)?;
+        self.emit_status();
+        #[cfg(debug_assertions)]
+        eprintln!("armed: host mode, button map set, spy on");
+        Ok(())
+    }
+
+    /// Sends whatever changed since the last apply (everything after `arm`). Problems
+    /// that don't lose the connection are recorded, and the rest still applies.
+    pub fn apply<T: Transport>(&mut self, m: &mut Mouse<T>) -> Result<(), Error> {
+        let Some(s) = self.engine.settings().cloned() else { return Ok(()) };
+        let old = self.applied.clone();
+        let mut problems: Vec<String> = Vec::new();
+        let mut check = |r: Result<(), Error>| -> Result<(), Error> {
+            match r {
+                Err(e) if e.drops_connection() => Err(e),
+                Err(e) => {
+                    problems.push(e.to_string());
+                    Ok(())
+                }
+                Ok(()) => Ok(()),
+            }
+        };
+        if old.as_ref().map(|o| o.report_rate_hz) != Some(s.report_rate_hz) {
+            if let Some(ms) = s.report_rate_hz.and_then(|hz| u8::try_from(1000 / hz.max(1)).ok()) {
+                check(m.set_report_interval(ms))?;
+            }
+        }
+        if old.as_ref().map_or(true, |o| o.buttons != s.buttons || o.gshift_buttons != s.gshift_buttons) {
+            if let Some(orig) = self.orig_map.clone() {
+                let map = self.engine.button_map(&orig);
+                check(m.set_spy_map(&map))?;
+            }
+        }
+        for (zone, light) in s.lighting.iter().enumerate() {
+            if old.as_ref().and_then(|o| o.lighting.get(zone)) == Some(light) {
+                continue;
+            }
+            if let Some(effects) = self.leds.get(zone) {
+                check(m.set_zone_lighting(zone as u8, effects, light))?;
+            }
+        }
+        if let Some(dpi) = self.engine.current_dpi() {
+            if self.applied_dpi != Some(dpi) {
+                check(m.set_dpi(dpi))?;
+                self.applied_dpi = Some(dpi);
+            }
+        }
+        self.applied = Some(s);
+        if !problems.is_empty() {
+            self.last_error = Some(problems.join(" "));
+            self.emit_status();
+        }
+        Ok(())
+    }
+
+    /// `apply` for after a page command: a lost connection only marks the mouse for
+    /// re-arming (the edit itself is already saved in the app's file).
+    pub fn apply_quietly<T: Transport>(&mut self, m: &mut Mouse<T>) {
+        if !self.armed {
+            return;
+        }
+        if let Err(e) = self.apply(m) {
+            self.fail(&e);
+            if e.drops_connection() {
+                self.lost();
+            }
+        }
+    }
+
+    /// Records whether software mode is on in the app's file.
+    pub fn save_enabled(&mut self, on: bool) -> Result<(), Error> {
+        self.store.software_mode = on;
+        self.store.save(&self.path)
+    }
+
+    /// Gives the mouse back: stops macros, restores the button map, LEDs and onboard mode.
+    pub fn disarm<T: Transport>(&mut self, m: &mut Mouse<T>) -> Result<(), Error> {
+        self.release_everything();
+        self.armed = false;
+        let mut first: Option<Error> = None;
+        let mut note = |r: Result<(), Error>| {
+            if let Err(e) = r {
+                first.get_or_insert(e);
+            }
+        };
+        note(m.stop_spy());
+        if let Some(orig) = self.orig_map.clone() {
+            note(m.set_spy_map(&orig));
+        }
+        if !self.leds.is_empty() {
+            note(m.led_software_control(false));
+        }
+        note(m.set_mode(true));
+        m.hidpp.listening = false;
+        self.emit_status();
+        first.map_or(Ok(()), Err)
+    }
+
+    /// Stops macros and lets go of every key or button the app is holding down.
+    pub fn release_everything(&mut self) {
+        self.scrolling = None;
+        self.runner.stop_all();
+        let actions = self.engine.release_all();
+        for a in actions {
+            if let Action::Send(inputs) = a {
+                self.runner.sink().send(&inputs);
+            }
+        }
+    }
+
+    /// The connection was lost.
+    pub fn lost(&mut self) {
+        self.gave_up = false;
+        if self.armed {
+            self.release_everything();
+            self.armed = false;
+            self.emit_status();
+        }
+    }
+
+    /// Handles button events for up to `timeout_ms`, and checks the mouse is still in host
+    /// mode now and then (it isn't after a replug or if G Hub took over).
+    pub fn tick<T: Transport>(&mut self, m: &mut Mouse<T>, timeout_ms: i32) -> Result<(), Error> {
+        let mut wait = timeout_ms;
+        while let Some(r) = m.hidpp.next_event(wait)? {
+            wait = 0;
+            if let Some(held) = m.spy_event(&r) {
+                self.on_buttons(m, held)?;
+            }
+        }
+        if let Some((slot, clicks, next)) = self.scrolling {
+            if Instant::now() >= next {
+                self.runner.sink().send(&[Input::HWheel { clicks }]);
+                self.scrolling = Some((slot, clicks, Instant::now() + SCROLL_EVERY));
+            }
+        }
+        if self.last_mode_check.elapsed() >= MODE_CHECK {
+            self.last_mode_check = Instant::now();
+            if m.mode()? != Mode::Host {
+                self.lost();
+            }
+        }
+        Ok(())
+    }
+
+    pub fn on_buttons<T: Transport>(&mut self, m: &mut Mouse<T>, held: u16) -> Result<(), Error> {
+        // Debug builds log every button event, for checking the bit → button order.
+        #[cfg(debug_assertions)]
+        eprintln!("buttons held {held:#06X}");
+        for action in self.engine.on_buttons(held) {
+            #[cfg(debug_assertions)]
+            eprintln!("  {action:?}");
+            match action {
+                Action::Send(inputs) => self.runner.sink().send(&inputs),
+                Action::SetDpi(dpi) => {
+                    m.set_dpi(dpi)?;
+                    self.applied_dpi = Some(dpi);
+                    (self.emit)("dpi-changed", json!({ "dpi": dpi, "stage": self.engine.stage() }));
+                }
+                Action::StartMacro { slot, id, repeat } => {
+                    if let Some(def) = self.engine.macro_def(id).cloned() {
+                        self.runner.start(slot, &def, repeat);
+                    }
+                }
+                Action::StopMacro { slot } => self.runner.stop(slot),
+                Action::ScrollHold { slot, clicks } => {
+                    self.runner.sink().send(&[Input::HWheel { clicks }]);
+                    self.scrolling = Some((slot, clicks, Instant::now() + SCROLL_DELAY));
+                }
+                Action::ScrollStop { slot } => {
+                    if matches!(self.scrolling, Some((s, ..)) if s == slot) {
+                        self.scrolling = None;
+                    }
+                }
+                Action::Profile(step) => {
+                    let n = self.store.profile_count.max(1) as i32;
+                    let at = (self.store.active as i32 - 1).clamp(0, n - 1);
+                    let next = ((at + step as i32).rem_euclid(n) + 1) as u16;
+                    if let Err(e) = self.set_active(next) {
+                        self.fail(&e);
+                    }
+                    self.apply(m)?;
+                }
+                Action::Pressed { slot } => (self.emit)("mouse-button-pressed", json!({ "slot": slot })),
+            }
+        }
+        Ok(())
+    }
+
+    // ---- What the page's commands do in software mode ----
+
+    fn image(&self, address: u16) -> Result<ProfileImage, Error> {
+        self.images
+            .get(&address)
+            .copied()
+            .ok_or_else(|| Error::Refused(format!("profile {address} isn't set up yet. Plug in the mouse first")))
+    }
+
+    pub fn read_profile(&self, address: u16) -> Result<ProfileImage, Error> {
+        self.image(address)
+    }
+
+    /// Backs up every profile in use (the page's "Backup All"). Returns the files.
+    pub fn backup_all(&self) -> Result<Vec<String>, Error> {
+        if !self.seeded() {
+            return Err(Error::Refused("there are no profiles yet. Plug in the mouse first".into()));
+        }
+        ADDRESSES[..self.store.profile_count.max(1) as usize]
+            .iter()
+            .map(|&a| backup::save(&self.backups, a, &self.image(a)?))
+            .collect()
+    }
+
+    /// Like the onboard save: refused if the stored profile no longer matches `base`.
+    pub fn save_profile(&mut self, address: u16, base: &Settings, wanted: &Settings) -> Result<WriteReport, Error> {
+        let current = self.image(address)?;
+        if &current.settings() != base {
+            return Err(Error::Refused(
+                "the profile changed since it was loaded. Press Refresh and make your changes again".into(),
+            ));
+        }
+        for b in wanted.buttons.iter().chain(&wanted.gshift_buttons) {
+            if let Binding::Macro { sector, .. } = b {
+                if !self.store.macros.iter().any(|m| m.id == Some(*sector)) {
+                    return Err(Error::Refused(format!("there's no macro {sector}")));
+                }
+            }
+        }
+        let new = current.with_settings(wanted)?;
+        let changed = new.diff(&current).len();
+        if changed > 0 {
+            self.images.insert(address, new);
+            self.persist()?;
+            if address == self.store.active {
+                let (old, now) = (current.settings(), new.settings());
+                let differs = |a: &[Binding], b: &[Binding], i: usize| a.get(i) != b.get(i);
+                let changed_slots: Vec<usize> = (0..old.buttons.len().max(now.buttons.len()))
+                    .chain(0..old.gshift_buttons.len().max(now.gshift_buttons.len()))
+                    .filter(|&i| {
+                        differs(&old.buttons, &now.buttons, i) || differs(&old.gshift_buttons, &now.gshift_buttons, i)
+                    })
+                    .collect();
+                self.stop_slots(changed_slots);
+                self.engine.set_settings(now, false);
+            }
+        }
+        Ok(WriteReport { backup_file: None, bytes_changed: changed, reloaded: address == self.store.active })
+    }
+
+    /// Puts a profile backup file's settings into the app's profile `address`.
+    pub fn restore_profile(&mut self, address: u16, image: &ProfileImage) -> Result<WriteReport, Error> {
+        if !image.crc_ok() {
+            return Err(Error::Refused("that backup fails its checksum".into()));
+        }
+        let current = self.image(address)?;
+        let base = current.settings();
+        self.save_profile(address, &base, &image.settings())
+    }
+
+    pub fn set_active(&mut self, address: u16) -> Result<(), Error> {
+        if !ADDRESSES[..self.store.profile_count as usize].contains(&address) {
+            return Err(Error::Refused(format!("profile {address} is switched off")));
+        }
+        let s = self.image(address)?.settings();
+        self.store.active = address;
+        self.persist()?;
+        self.release_everything();
+        self.engine.set_settings(s, true);
+        (self.emit)("profile-changed", json!({ "address": address }));
+        Ok(())
+    }
+
+    pub fn set_profile_count(&mut self, count: u8) -> Result<(), Error> {
+        if !(1..=ADDRESSES.len() as u8).contains(&count) {
+            return Err(Error::Invalid(format!("Use 1 to {} profiles", ADDRESSES.len())));
+        }
+        self.store.profile_count = count;
+        if self.store.active > count as u16 {
+            self.set_active(1)?;
+        }
+        self.persist()
+    }
+
+    /// `info` from the mouse, with the app's profiles in place of the onboard ones.
+    pub fn overlay(&self, info: &mut MouseInfo) {
+        if self.armed {
+            info.mode = Mode::Software;
+        }
+        if self.seeded() {
+            info.slots = ADDRESSES
+                .iter()
+                .map(|&address| Slot { address, enabled: address <= self.store.profile_count as u16, writable: true })
+                .collect();
+            info.current_profile = self.store.active;
+        }
+    }
+
+    pub fn list_macros(&self) -> Vec<Macro> {
+        self.store.macros.clone()
+    }
+
+    /// Writes a macro backup (the same file format as onboard ones) so Undo works.
+    fn backup_macro(&self, id: u16) -> Result<Option<String>, Error> {
+        match self.store.macros.iter().find(|m| m.id == Some(id)) {
+            Some(old) => Ok(Some(backup::save_macro_sector(&self.backups, id, &macros::encode_sector(old)?)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn save_macro(&mut self, m: &Macro) -> Result<Macro, Error> {
+        // Same limits as onboard (name, length, keys released), so a later "Save to mouse" fits.
+        let bytes = macros::encode_sector(m)?;
+        let id = match m.id {
+            Some(id) if self.store.macros.iter().any(|x| x.id == Some(id)) => id,
+            Some(_) => return Err(Error::Refused("that macro no longer exists".into())),
+            None => MACRO_IDS
+                .clone()
+                .find(|i| !self.store.macros.iter().any(|x| x.id == Some(*i)))
+                .ok_or_else(|| Error::Refused("there's no room for another macro".into()))?,
+        };
+        let saved = macros::decode_sector(id, &bytes).ok_or_else(|| Error::Invalid("The macro couldn't be stored".into()))?;
+        if self.store.macros.iter().any(|x| x.id == Some(id) && *x == saved) {
+            return Ok(saved);
+        }
+        self.backup_macro(id)?;
+        self.store.macros.retain(|x| x.id != Some(id));
+        self.store.macros.push(saved.clone());
+        self.store.macros.sort_by_key(|x| x.id);
+        self.persist()?;
+        self.stop_slots(self.slots_running(id));
+        self.engine.set_macros(&self.store.macros);
+        Ok(saved)
+    }
+
+    fn macro_user(&self, id: u16) -> Option<(u16, usize, bool)> {
+        for (&address, image) in &self.images {
+            let s = image.settings();
+            for (gshift, list) in [(false, &s.buttons), (true, &s.gshift_buttons)] {
+                if let Some(i) = list.iter().position(|b| matches!(b, Binding::Macro { sector, .. } if *sector == id)) {
+                    return Some((address, i, gshift));
+                }
+            }
+        }
+        None
+    }
+
+    pub fn delete_macro(&mut self, id: u16) -> Result<Option<String>, Error> {
+        if let Some((profile, button, gshift)) = self.macro_user(id) {
+            let which = if gshift { "G-Shift button" } else { "button" };
+            return Err(Error::Refused(format!(
+                "profile {profile}'s {which} {} still runs this macro. Change that button first",
+                button + 1
+            )));
+        }
+        let file = self.backup_macro(id)?;
+        self.store.macros.retain(|x| x.id != Some(id));
+        self.persist()?;
+        self.engine.set_macros(&self.store.macros);
+        Ok(file)
+    }
+
+    /// Restores a macro backup file (`bytes`: a whole sector, empty or one of this app's).
+    pub fn restore_macro(&mut self, id: u16, bytes: &[u8]) -> Result<(), Error> {
+        if bytes.len() != PROFILE_LEN {
+            return Err(Error::Invalid("That macro backup isn't 256 bytes".into()));
+        }
+        if bytes.iter().all(|&b| b == 0xFF) {
+            if self.store.macros.iter().any(|m| m.id == Some(id)) {
+                self.delete_macro(id)?;
+            }
+            return Ok(());
+        }
+        let m = macros::decode_sector(id, bytes).ok_or_else(|| Error::Refused("that backup isn't a macro this app wrote".into()))?;
+        self.backup_macro(id)?;
+        self.store.macros.retain(|x| x.id != Some(id));
+        self.store.macros.push(m);
+        self.store.macros.sort_by_key(|x| x.id);
+        self.persist()?;
+        self.stop_slots(self.slots_running(id));
+        self.engine.set_macros(&self.store.macros);
+        Ok(())
+    }
+}
+
+impl Drop for Soft {
+    fn drop(&mut self) {
+        self.release_everything();
+    }
+}

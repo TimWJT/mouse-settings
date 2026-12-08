@@ -17,7 +17,8 @@ for (const [, name, params] of mainRs.matchAll(/#\[tauri::command\]\s*(?:async\s
   // Split on commas outside <...> (State<'_, App> has one).
   for (const p of params.split(/,(?![^<]*>)/).map(x => x.trim()).filter(Boolean)) {
     const [arg, type] = p.split(/:\s*/);
-    if (type.startsWith('State<')) continue;
+    // Tauri fills these in itself; the page doesn't pass them.
+    if (type.startsWith('State<') || type === 'AppHandle') continue;
     args[camel(arg)] = type.trim();
   }
   commands[name] = args;
@@ -34,9 +35,10 @@ const macro = {
 const sampleArgs = {
   readProfile: [1], saveProfile: [1, {}, {}], setOnboardMode: [true], setCurrentProfile: [1],
   restoreBackup: ['profile-1-1.bin'], saveMacro: [macro], deleteMacro: [6], restoreMacroBackup: ['macro-6-1.bin'],
+  setSoftwareMode: [true], setProfileCount: [2], setAutostart: [true],
 };
 
-const jsType = { u16: 'number', bool: 'boolean', String: 'string', Settings: 'object', Macro: 'object' };
+const jsType = { u8: 'number', u16: 'number', bool: 'boolean', String: 'string', Settings: 'object', Macro: 'object' };
 
 test('main.rs parses into commands', () => {
   ok(Object.keys(commands).length >= 12, Object.keys(commands).join(','));
