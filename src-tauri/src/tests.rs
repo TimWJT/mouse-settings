@@ -470,7 +470,8 @@ fn binding_a_button_to_a_macro_and_deleting_it() {
     wanted.buttons[5] = Binding::Mouse { button: 6 };
     m.save_settings(1, &base, &wanted, no_backup).unwrap();
     let mut log = Vec::new();
-    m.delete_macro(id, keep(&mut log)).unwrap();
+    let file = m.delete_macro(id, keep(&mut log)).unwrap();
+    assert!(file.is_some(), "delete returns its backup file");
     assert_eq!(log[0].0, 6);
     assert!(macros::decode_sector(6, &log[0].1).is_some(), "backup holds the macro");
     assert_eq!(sim(&mut m).sectors[&6], vec![0xFF; 256]);

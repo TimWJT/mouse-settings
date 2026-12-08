@@ -81,7 +81,7 @@ test('macro bindings point at the macro sector and are labelled by name', () => 
   const macros = [{ id: 6, offset: 48, name: 'Copy', mode: 'once', steps: [] }];
   assertEquals(macroBinding(macros[0]), { kind: 'macro', sector: 6, offset: 48 });
   assertEquals(bindingLabel({ kind: 'macro', sector: 6, offset: 48 }, macros), 'Macro: Copy');
-  assertEquals(bindingLabel({ kind: 'macro', sector: 9, offset: 64 }, macros), 'Macro (9:64)');
+  assertEquals(bindingLabel({ kind: 'macro', sector: 9, offset: 64 }, macros), "G Hub macro (9:64), can't edit here");
   assertEquals(findMacro({ kind: 'macro', sector: 9, offset: 64 }, macros), undefined);
   const after = clone(sample);
   after.buttons[3] = macroBinding(macros[0]);

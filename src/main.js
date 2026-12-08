@@ -1,7 +1,7 @@
 import { api, isPreview } from './api.js';
 import {
   MOD, KEY_USAGE, USAGE_NAME, RATES, DPI, MACRO_OFFSET,
-  bindingLabel, macroBinding, macroProblems,
+  bindingLabel, macroBinding, macroProblems, partnerStep,
   rgbToHex, hexToRgb, snapDpi, clone, equal,
 } from './model.js';
 
@@ -137,7 +137,7 @@ const state = {
   backups: [],
   macroBackups: [],
   accent: localStorage.getItem('ms_accent') || 'cobalt',
-  customAccentHex: localStorage.getItem('ms_accent_hex') || '#5B9BF8',
+  customAccentHex: /^#[0-9a-fA-F]{6}$/.test(localStorage.getItem('ms_accent_hex') || '') ? localStorage.getItem('ms_accent_hex') : '#5B9BF8',
   soundOn: localStorage.getItem('ms_sound') !== '0',
   tab: 'buttons',
   selectedStage: 0,
@@ -166,6 +166,8 @@ const state = {
   copiedBind: null,
   copiedSteps: null,
   showShortcuts: false,
+  readOnly: false,
+  _delArmTimer: null,
   copyFrom: 1,
   copyTo: 2,
 };
@@ -244,43 +246,111 @@ function showToast(msg, { err = false, undoFn = null } = {}) {
 function scheduleAutoSave(toastMsg, undoFn = null) {
   if (toastMsg) showToast(toastMsg, { undoFn });
   if (!state.settings || !state.base) { render(); return; }
+  if (state.readOnly) {
+    showToast('This mouse has no writable onboard profile, so changes are not saved.', { err: true });
+    return;
+  }
   state.saveState = 'saving';
   render();
   clearTimeout(autoSaveTimer);
   autoSaveTimer = setTimeout(() => flushAutoSave(), 450);
 }
 
-async function flushAutoSave() {
-  if (!state.settings || !state.base) return;
+async function flushAutoSave({ fromSettle = false } = {}) {
+  if (state.readOnly) return true;
+  if (busy && !fromSettle) {
+    clearTimeout(autoSaveTimer);
+    autoSaveTimer = setTimeout(() => flushAutoSave(), 450);
+    return false;
+  }
+  if (!state.settings || !state.base) return true;
   if (equal(state.settings, state.base)) {
     state.saveState = 'saved';
     render();
-    return;
+    return true;
   }
   if (saveInFlight) {
     saveQueued = true;
-    return;
+    return false;
   }
   saveInFlight = true;
+  let ok = false;
   const addr = state.address;
   const baseSnap = clone(state.base);
   const nextSnap = clone(state.settings);
   try {
     await api.saveProfile(addr, baseSnap, nextSnap);
-    state.base = nextSnap;
-    state.saveState = 'saved';
+    // Another profile may have been loaded while this write ran; its base is not ours to touch.
+    if (state.address === addr) {
+      state.base = nextSnap;
+      state.saveState = 'saved';
+    }
+    ok = true;
     state.backups = await api.listBackups().catch(() => state.backups);
   } catch (err) {
-    state.saveState = 'error';
+    if (state.address === addr) state.saveState = 'error';
     showToast(err?.message || String(err), { err: true });
+    if (/not found|Lost the connection|stopped answering/i.test(err?.message || String(err))) {
+      state.connected = false;
+      state.errorText = err?.message || String(err);
+    }
   } finally {
     saveInFlight = false;
     render();
     if (saveQueued) {
       saveQueued = false;
-      flushAutoSave();
+      flushAutoSave({ fromSettle });
     }
   }
+  return ok;
+}
+
+/** Cancels any pending debounced edit and waits for an already-running write to finish (before refresh or restoring the active profile). */
+async function cancelAutoSave() {
+  clearTimeout(autoSaveTimer);
+  autoSaveTimer = null;
+  saveQueued = false;
+  while (saveInFlight) await new Promise(r => setTimeout(r, 25));
+}
+
+/** Writes any pending edit now and waits for every write to finish. Returns true if safe to proceed. */
+async function settleAutoSave() {
+  if (state.readOnly) return true;
+  clearTimeout(autoSaveTimer);
+  autoSaveTimer = null;
+  if (state.saveState === 'error') {
+    while (saveInFlight || saveQueued) await new Promise(r => setTimeout(r, 25));
+    return true;
+  }
+  if (state.settings && state.base && !equal(state.settings, state.base)) {
+    await flushAutoSave({ fromSettle: true });
+  }
+  while (saveInFlight || saveQueued) await new Promise(r => setTimeout(r, 25));
+  return !state.settings || !state.base || equal(state.settings, state.base);
+}
+
+/** Runs one USB action at a time: a second click while one is running does nothing. */
+let busy = false;
+async function exclusive(fn) {
+  if (busy) return;
+  busy = true;
+  try { return await fn(); } finally { busy = false; }
+}
+
+/** Saves pending edits, then makes `addr` the active profile and loads it. Returns true if switched. */
+async function switchProfile(addr) {
+  if (!(await settleAutoSave())) {
+    showToast("Couldn't save your last change, so you're still on this profile. Switch again to discard it.", { err: true });
+    return false;
+  }
+  await api.setCurrentProfile(addr);
+  await loadProfile(addr);
+  return true;
+}
+
+function profileName(addr) {
+  const i = state.writableSlots.indexOf(addr);
+  return i >= 0 ? `Profile ${i + 1}` : `Profile ${addr}`;
 }
 
 /* ---- History Stack (Ctrl+Z / Ctrl+Y / Revert All) ---- */
@@ -298,7 +368,8 @@ function performUndo() {
   SFX.undo();
   state.future.push(JSON.stringify(state.settings));
   state.settings = JSON.parse(state.history.pop());
-  state.selectedStage = Math.min(state.selectedStage, state.settings.dpiStages.length - 1);
+  clampStage();
+  clearOneShotUndo();
   scheduleAutoSave('Undone');
 }
 function performRedo() {
@@ -306,7 +377,8 @@ function performRedo() {
   SFX.bind();
   state.history.push(JSON.stringify(state.settings));
   state.settings = JSON.parse(state.future.pop());
-  state.selectedStage = Math.min(state.selectedStage, state.settings.dpiStages.length - 1);
+  clampStage();
+  clearOneShotUndo();
   scheduleAutoSave('Redone');
 }
 function performRevert() {
@@ -315,8 +387,22 @@ function performRevert() {
   SFX.undo();
   pushHistory();
   state.settings = clone(state.initialSettings);
-  state.selectedStage = Math.min(state.selectedStage, state.settings.dpiStages.length - 1);
+  clampStage();
+  clearOneShotUndo();
   scheduleAutoSave('Reverted all changes', () => performUndo());
+}
+function clampStage() {
+  state.selectedStage = Math.max(0, Math.min(state.selectedStage, state.settings.dpiStages.length - 1));
+}
+function clearOneShotUndo() {
+  state.undo = { bind: null, reset: null, disable: null, dpiRemove: null, syncZones: null };
+}
+/** Changes the selected DPI stage's value; does nothing when the profile has no stages. */
+function setSelectedDpi(fn) {
+  const st = state.settings;
+  if (!st || st.dpiStages[state.selectedStage] === undefined) return false;
+  st.dpiStages[state.selectedStage] = snapDpi(fn(st.dpiStages[state.selectedStage]));
+  return true;
 }
 
 /* ---- Hardware Loading ---- */
@@ -327,14 +413,18 @@ async function loadProfile(address) {
   state.settings = clone(res.settings);
   state.initialSettings = clone(res.settings);
   state.raw = res.raw || [];
-  state.selectedStage = Math.min(state.settings.defaultStage ?? 0, state.settings.dpiStages.length - 1);
+  state.selectedStage = Math.max(0, Math.min(state.settings.defaultStage ?? 0, state.settings.dpiStages.length - 1));
   state.history = [];
   state.future = [];
-  state.undo = { bind: null, reset: null, disable: null, dpiRemove: null, syncZones: null };
+  clearOneShotUndo();
   state.saveState = 'saved';
+  if (res.crcOk === false) {
+    showToast("This profile fails its own checksum, so changes to it can't be saved.", { err: true });
+  }
 }
 
 async function loadMouse() {
+  await cancelAutoSave();
   state.loading = true;
   state.errorText = '';
   render();
@@ -343,7 +433,8 @@ async function loadMouse() {
     state.info = info;
     state.connected = true;
     const writable = (info.slots || []).filter(s => s.writable && s.enabled).map(s => s.address);
-    state.writableSlots = writable.length ? writable : [1];
+    state.readOnly = writable.length === 0;
+    state.writableSlots = writable.length ? writable : [info.currentProfile || 1];
     const startAddr = writable.includes(info.currentProfile) ? info.currentProfile : state.writableSlots[0];
     state.copyFrom = state.writableSlots[0];
     state.copyTo = state.writableSlots[1] ?? state.writableSlots[0];
@@ -368,7 +459,7 @@ async function loadMouse() {
 /* ---- Helpers ---- */
 const LOG_MIN = Math.log(DPI.min), LOG_MAX = Math.log(DPI.max);
 const dpiPct = v => ((Math.log(Math.max(DPI.min, Math.min(DPI.max, v))) - LOG_MIN) / (LOG_MAX - LOG_MIN)) * 100;
-const esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+const esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 
 function profileLabel(idx, total) {
   if (total <= 2) return `Profile ${idx}`;
@@ -408,8 +499,12 @@ function currentKeyParts() {
   const mods = Object.entries(state.keyMods).filter(([, v]) => v).map(([k]) => k);
   return state.keyPickUsage != null ? [...mods, USAGE_NAME[state.keyPickUsage] ?? `Key ${state.keyPickUsage}`] : mods;
 }
+const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
 function macroMetaFor(id) {
-  return state.macroMeta[id] || { color: null, useStdDelay: false, stdDelayMs: 50, showDownUp: true };
+  const m = { color: null, useStdDelay: false, stdDelayMs: 50, showDownUp: true, ...(state.macroMeta[id] || {}) };
+  if (!HEX_COLOR.test(m.color || '')) m.color = null; // stored in localStorage, goes into HTML
+  m.stdDelayMs = Math.max(1, Math.min(5000, Math.round(Number(m.stdDelayMs)) || 50));
+  return m;
 }
 function setMacroMetaFor(id, patch) {
   state.macroMeta[id] = { ...macroMetaFor(id), ...patch };
@@ -446,9 +541,11 @@ function appendBindingToMacro(binding) {
     showToast('Onboard macros only support keyboard keys, mouse clicks (M1–M5), and delays.', { err: true });
     return;
   }
-  state.macroStudio.selectedSteps = [];
-  for (let i = addedStart; i < m.steps.length; i++) state.macroStudio.selectedSteps.push(i);
-  state.macroStudio.lastSelectedStep = m.steps.length - 1;
+  const added = [];
+  for (let i = addedStart; i < m.steps.length; i++) added.push(i);
+  const vis = visibleOnly(added);
+  state.macroStudio.selectedSteps = vis;
+  state.macroStudio.lastSelectedStep = vis.length ? vis[vis.length - 1] : null;
   SFX.bind();
   render();
 }
@@ -481,12 +578,12 @@ function renderLeftLibrary() {
     let visualKeysHtml = '';
     if (s.listeningKey) {
       visualKeysHtml = s.heldMods.length
-        ? s.heldMods.map(m => `<span class="live-cap held mono">${m}</span>`).join('<span class="live-plus">+</span>') + '<span class="live-plus">+</span><span class="mono" style="font-size:11.5px; color:var(--a);">…</span>'
-        : `<span class="mono" style="font-size:12.5px; font-weight:600; color:var(--a);">Press any key…</span>`;
+        ? s.heldMods.map(m => `<span class="live-cap held mono">${m}</span>`).join('<span class="live-plus">+</span>') + '<span class="live-plus">+</span><span class="mono" data-style="font-size:11.5px; color:var(--a);">…</span>'
+        : `<span class="mono" data-style="font-size:12.5px; font-weight:600; color:var(--a);">Press any key…</span>`;
     } else if (parts.length) {
       visualKeysHtml = parts.map(p => `<span class="live-cap mono">${esc(p)}</span>`).join('<span class="live-plus">+</span>');
     } else {
-      visualKeysHtml = `<span class="mono" style="font-size:12.5px; color:var(--t3);">Click &amp; press key…</span>`;
+      visualKeysHtml = `<span class="mono" data-style="font-size:12.5px; color:var(--t3);">Click &amp; press key…</span>`;
     }
 
     const groupsHtml = KEY_GROUPS.map(g => {
@@ -508,10 +605,10 @@ function renderLeftLibrary() {
         <div class="capture-box ${s.listeningKey ? 'listening' : ''}" data-listen-key draggable="${kb ? 'true' : 'false'}" ${kb ? `data-drag-binding='${JSON.stringify(kb)}'` : ''}>
           <div class="live-keys-row">${visualKeysHtml}</div>
           ${inMacroEdit
-            ? `<button class="mini-btn accent" data-macro-add-key ${!kb ? 'disabled' : ''} style="padding:4px 9px; flex-shrink:0;">+ Add</button>`
+            ? `<button class="mini-btn accent" data-macro-add-key ${!kb ? 'disabled' : ''} data-style="padding:4px 9px; flex-shrink:0;">+ Add</button>`
             : canUndoBind
-              ? `<button class="mini-btn undo" data-undo="bind" style="padding:4px 9px; flex-shrink:0;">↶ Undo</button>`
-              : `<button class="mini-btn accent" data-bind-key ${s.selectedSlot === null || !kb ? 'disabled' : ''} style="padding:4px 9px; flex-shrink:0;">Bind</button>`}
+              ? `<button class="mini-btn undo" data-undo="bind" data-style="padding:4px 9px; flex-shrink:0;">↶ Undo</button>`
+              : `<button class="mini-btn accent" data-bind-key ${s.selectedSlot === null || !kb ? 'disabled' : ''} data-style="padding:4px 9px; flex-shrink:0;">Bind</button>`}
         </div>
         <div class="mod-row">
           ${['Ctrl','Shift','Alt','Win'].map(m => `
@@ -520,7 +617,7 @@ function renderLeftLibrary() {
         </div>
       </div>
       <div class="lib-list">
-        ${groupsHtml || `<div style="color:var(--t3); font-size:12px; padding:12px 4px;">No matching keys</div>`}
+        ${groupsHtml || `<div data-style="color:var(--t3); font-size:12px; padding:12px 4px;">No matching keys</div>`}
       </div>`;
   } else if (s.btnTab === 'system') {
     const items = SYSTEM_PRESETS.filter(c => !q || c.label.toLowerCase().includes(q) || c.tag.toLowerCase().includes(q));
@@ -543,7 +640,7 @@ function renderLeftLibrary() {
         }).join('')}
       </div>`;
   } else {
-    const items = s.macros.filter(m => !q || m.name.toLowerCase().includes(q));
+    const items = s.macros;
     body = `
       <button class="create-macro-btn" data-new-macro ${s.macroStudio?.isNew ? 'disabled' : ''}>${s.macroStudio?.isNew ? 'Creating Macro…' : '+ Create New Macro'}</button>
       <div class="lib-list">
@@ -556,10 +653,10 @@ function renderLeftLibrary() {
           return `
             <div class="macro-card ${isAsgn || isEd ? 'assigned' : ''}" draggable="true" data-drag-binding='${JSON.stringify(mb)}' data-macro-card="${m.id}">
               <div class="macro-card-main">
-                <div style="min-width:0;">
-                  <div class="item-label" style="display:flex; align-items:center; gap:6px;">
-                    ${meta.color ? `<span style="width:7px; height:7px; border-radius:99px; background:${meta.color}; flex-shrink:0;"></span>` : ''}
-                    <span style="overflow:hidden; text-overflow:ellipsis;">${esc(m.name)}</span>
+                <div data-style="min-width:0;">
+                  <div class="item-label" data-style="display:flex; align-items:center; gap:6px;">
+                    ${meta.color ? `<span data-style="width:7px; height:7px; border-radius:99px; background:${meta.color}; flex-shrink:0;"></span>` : ''}
+                    <span data-style="overflow:hidden; text-overflow:ellipsis;">${esc(m.name)}</span>
                   </div>
                   <div class="mono item-meta">${esc(modeLbl)} · ${m.steps.length} steps</div>
                 </div>
@@ -591,7 +688,7 @@ function studioMouseSvg() {
     [118, 64], [92, 64],
   ];
   return `
-  <svg viewBox="0 0 210 315" style="width:215px; height:auto; margin:0 auto; display:block; position:relative; z-index:5;" fill="none">
+  <svg viewBox="0 0 210 315" data-style="width:215px; height:auto; margin:0 auto; display:block; position:relative; z-index:5;" fill="none">
     <path d="M105 18 C73 18 54 36 50 68 L44 132 C38 142 29 156 29 173 C29 194 40 205 46 218 L50 245 C56 284 77 302 106 302 C138 302 158 282 164 242 L166 160 C166 108 164 72 158 46 C152 26 132 18 105 18 Z"
           fill="#1b1d23" stroke="rgba(255,255,255,0.18)" stroke-width="1.6"/>
     <path d="M102 21 C78 21 62 36 56 64 L53 122 L99 122 L99 21 Z" fill="#23262e" stroke="rgba(255,255,255,0.14)" stroke-width="1.2"/>
@@ -611,7 +708,7 @@ function studioMouseSvg() {
       const isDis = s.settings?.buttons[i]?.kind === 'disabled';
       const lit = isSel || isHov || isOver;
       return `
-        <g style="cursor:pointer;" data-slot="${i}" data-drop-slot="${i}" data-hover-slot="${i}">
+        <g data-style="cursor:pointer;" data-slot="${i}" data-drop-slot="${i}" data-hover-slot="${i}">
           <circle cx="${x}" cy="${y}" r="${isOver ? 14 : lit ? 10.5 : 7.5}" fill="${lit ? 'var(--a-soft)' : 'rgba(255,255,255,0.07)'}"/>
           <circle data-mouse-dot="${i}" cx="${x}" cy="${y}" r="${lit ? 5 : 3.6}" fill="${isSel ? (isDis ? '#ef4444' : 'var(--a)') : isHov ? '#ffffff' : '#9ea3b2'}"/>
         </g>`;
@@ -693,13 +790,13 @@ function renderMacroStudio() {
   if (ms.phase === 'pick-type') {
     return `
       <div class="macro-studio">
-        <div class="page-head" style="justify-content:flex-end;">
-          <button class="mini-btn danger" data-cancel-macro>Cancel <span class="mono" style="opacity:0.65; margin-left:4px; font-size:11px;">Esc</span></button>
+        <div class="page-head" data-style="justify-content:flex-end;">
+          <button class="mini-btn danger" data-cancel-macro>Cancel <span class="mono" data-style="opacity:0.65; margin-left:4px; font-size:11px;">Esc</span></button>
         </div>
-        <div style="flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:30px;">
+        <div data-style="flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:30px;">
           <input id="macro-name" type="text" value="${esc(m.name)}"
-            style="font-size:24px; font-weight:700; text-align:center; background:transparent; color:var(--t1); border-bottom:2px solid var(--div); padding:6px 14px; width:280px;" />
-          <div style="font-size:11.5px; font-weight:700; letter-spacing:0.09em; text-transform:uppercase; color:var(--t2);">
+            data-style="font-size:24px; font-weight:700; text-align:center; background:transparent; color:var(--t1); border-bottom:2px solid var(--div); padding:6px 14px; width:280px;" />
+          <div data-style="font-size:11.5px; font-weight:700; letter-spacing:0.09em; text-transform:uppercase; color:var(--t2);">
             Select a type of macro you want to create
           </div>
           <div class="macro-type-grid">
@@ -711,7 +808,7 @@ function renderMacroStudio() {
               </button>`).join('')}
           </div>
         </div>
-        <div style="height:20px;"></div>
+        <div data-style="height:20px;"></div>
       </div>`;
   }
 
@@ -758,13 +855,13 @@ function renderMacroStudio() {
         <div class="ghub-macro-left">
           <div class="macro-title-row">
             <button class="macro-dot-trigger" data-toggle-color-pop title="Macro colour"
-              style="${meta.color ? `background:${meta.color}; box-shadow:none;` : ''}"></button>
+              data-style="${meta.color ? `background:${meta.color}; box-shadow:none;` : ''}"></button>
             <input id="macro-name" class="ghub-macro-title" type="text" value="${esc(m.name)}" />
             ${ms.colorPopOpen ? `
               <div class="macro-color-pop">
                 ${MACRO_COLORS.map(c => `
                   <button class="macro-swatch ${c ? '' : 'blank'}" data-set-macro-color="${c || ''}" title="${c || 'No colour'}"
-                    style="${c ? `background:${c};` : ''} ${meta.color === c ? 'outline:2px solid #fff; outline-offset:2px;' : ''}"></button>
+                    data-style="${c ? `background:${c};` : ''} ${meta.color === c ? 'outline:2px solid #fff; outline-offset:2px;' : ''}"></button>
                 `).join('')}
               </div>
             ` : ''}
@@ -786,7 +883,7 @@ function renderMacroStudio() {
               <span class="toggle-pill ${meta.useStdDelay ? 'on' : ''}"></span>
               <span>Standard Delays</span>
             </div>
-            <div class="std-ms-pill mono" style="opacity:${meta.useStdDelay ? 1 : 0.45};">
+            <div class="std-ms-pill mono" data-style="opacity:${meta.useStdDelay ? 1 : 0.45};">
               <input class="std-ms-input mono" type="number" min="1" max="5000" value="${meta.stdDelayMs}" data-macro-std-ms ${meta.useStdDelay ? '' : 'disabled'} />
               <span>ms</span>
             </div>
@@ -804,9 +901,9 @@ function renderMacroStudio() {
       <div class="ghub-timeline-stage" data-rec-surface data-macro-drop>
         ${selSet.size > 0 ? `
           <div class="ghub-sel-bar">
-            <span class="mono" style="color:var(--a); font-weight:700;">${selSet.size} selected</span>
+            <span class="mono" data-style="color:var(--a); font-weight:700;">${selSet.size} selected</span>
             <button class="icon-del-btn sm" data-del-selected-steps title="Delete selected steps">${ICONS.trash.replace(/width="16" height="16"/g, 'width="13" height="13"')}</button>
-            <button class="mini-btn" data-clear-step-sel style="padding:3px 8px;">Clear</button>
+            <button class="mini-btn" data-clear-step-sel data-style="padding:3px 8px;">Clear</button>
           </div>
         ` : ''}
         <div class="ghub-timeline-flow">
@@ -814,7 +911,7 @@ function renderMacroStudio() {
 
           ${ms.recording ? `
             <button class="ghub-menu-pill gp-rec recording" data-toggle-rec>
-              <span class="pill-ico" style="background:#ffffff; color:#e11d48;">
+              <span class="pill-ico" data-style="background:#ffffff; color:#e11d48;">
                 <svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor"><rect x="1" y="1" width="8" height="8" rx="1.5"/></svg>
               </span>
               <span>Stop Recording (Press keys or click here)</span>
@@ -829,15 +926,15 @@ function renderMacroStudio() {
               ${ms.addMenuOpen ? `
                 <div class="ghub-add-menu">
                   <button class="ghub-menu-pill gp-rec" data-toggle-rec>
-                    <span class="pill-ico" style="background:#ff1e4d; box-shadow:inset 0 0 0 1.8px #ffffff;"></span>
+                    <span class="pill-ico" data-style="background:#ff1e4d; box-shadow:inset 0 0 0 1.8px #ffffff;"></span>
                     <span>Record Keystrokes</span>
                   </button>
                   <button class="ghub-menu-pill gp-text" data-add-step="text">
-                    <span class="pill-ico" style="background:#f5c518; color:#181207; font-family:Georgia,serif; font-size:13px; font-weight:800;">T</span>
+                    <span class="pill-ico" data-style="background:#f5c518; color:#181207; font-family:Georgia,serif; font-size:13px; font-weight:800;">T</span>
                     <span>Text &amp; Emojis</span>
                   </button>
                   <button class="ghub-menu-pill gp-delay" data-add-step="delay">
-                    <span class="pill-ico" style="background:#aeb6cc; color:#181c26;">
+                    <span class="pill-ico" data-style="background:#aeb6cc; color:#181c26;">
                       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 2h14M5 22h14M6 2v4a6 6 0 0 0 6 6 6 6 0 0 0 6-6V2M6 22v-4a6 6 0 0 1 6-6 6 6 0 0 1 6 6v4"/></svg>
                     </span>
                     <span>Delay</span>
@@ -851,11 +948,11 @@ function renderMacroStudio() {
 
       <div class="ghub-macro-foot">
         ${!ms.isNew ? (ms.confirmDelete ? `
-          <button class="mini-btn" data-confirm-delete-macro="${m.id}" style="position:absolute; left:0; background:#dc2626; color:#ffffff; padding:8px 14px; border-radius:99px; font-weight:700;">
+          <button class="mini-btn" data-confirm-delete-macro="${m.id}" data-style="position:absolute; left:0; background:#dc2626; color:#ffffff; padding:8px 14px; border-radius:99px; font-weight:700;">
             Delete?
           </button>
         ` : `
-          <button class="icon-del-btn" data-arm-delete-macro title="Delete macro (Delete)" style="position:absolute; left:0;">
+          <button class="icon-del-btn" data-arm-delete-macro title="Delete macro (Delete)" data-style="position:absolute; left:0;">
             ${ICONS.trash}
           </button>
         `) : ''}
@@ -891,7 +988,7 @@ function renderButtonsMain() {
            draggable="true" data-drag-slot="${idx}" data-slot="${idx}" data-drop-slot="${idx}" data-hover-slot="${idx}">
         <div class="slot-card-top">
           <span class="slot-name">${esc(meta.slot)}</span>
-          <span class="mono" style="font-size:10px; color:var(--t3);">${meta.side === 'side' ? 'SIDE' : 'TOP'}</span>
+          <span class="mono" data-style="font-size:10px; color:var(--t3);">${meta.side === 'side' ? 'SIDE' : 'TOP'}</span>
         </div>
         <div class="slot-action ${isDis ? 'disabled-act' : ''}">${esc(isDis ? 'Disabled' : lbl)}</div>
       </div>`;
@@ -901,7 +998,7 @@ function renderButtonsMain() {
     <div class="stage-wrap">
       <div class="page-head">
         <h2 class="page-title">Buttons</h2>
-        <div style="display:flex; align-items:center; gap:7px;">
+        <div data-style="display:flex; align-items:center; gap:7px;">
           ${canUndoReset
             ? `<button class="mini-btn undo" data-undo="reset">↶ Undo</button>`
             : `<button class="mini-btn" data-reset-slot="${hasSel ? s.selectedSlot : ''}" ${hasSel ? '' : 'disabled'}>Reset${hasSel ? ' ' + esc(selShort) : ''}</button>`}
@@ -909,8 +1006,8 @@ function renderButtonsMain() {
             ? `<button class="mini-btn accent" data-enable-slot="${s.selectedSlot}">Enable</button>`
             : `<button class="mini-btn danger" data-disable-slot="${hasSel ? s.selectedSlot : ''}" ${hasSel ? '' : 'disabled'}>Disable</button>`}
           <span class="hdr-divider"></span>
-          <button class="mini-btn mono" data-global-undo ${s.history.length ? '' : 'disabled'} title="Undo (Ctrl+Z)" style="min-width:44px; text-align:center;">↶${s.history.length ? ' ' + s.history.length : ''}</button>
-          <button class="mini-btn mono" data-global-redo ${s.future.length ? '' : 'disabled'} title="Redo (Ctrl+Y)" style="min-width:44px; text-align:center;">↷${s.future.length ? ' ' + s.future.length : ''}</button>
+          <button class="mini-btn mono" data-global-undo ${s.history.length ? '' : 'disabled'} title="Undo (Ctrl+Z)" data-style="min-width:44px; text-align:center;">↶${s.history.length ? ' ' + s.history.length : ''}</button>
+          <button class="mini-btn mono" data-global-redo ${s.future.length ? '' : 'disabled'} title="Redo (Ctrl+Y)" data-style="min-width:44px; text-align:center;">↷${s.future.length ? ' ' + s.future.length : ''}</button>
           <button class="mini-btn danger" data-global-revert ${hasChanges ? '' : 'disabled'} title="Revert all changes">Revert All</button>
         </div>
       </div>
@@ -927,21 +1024,21 @@ function renderButtonsMain() {
 function renderDpiMain() {
   const s = state;
   const st = s.settings;
-  const curDpi = st.dpiStages[s.selectedStage] ?? st.dpiStages[0];
+  const curDpi = st.dpiStages[s.selectedStage] ?? st.dpiStages[0] ?? '';
   const canUndoRemove = Boolean(s.undo.dpiRemove);
   return `
-    <div style="display:flex; flex-direction:column; gap:16px; height:100%;">
+    <div data-style="display:flex; flex-direction:column; gap:16px; height:100%;">
       <div class="page-head"><h2 class="page-title">Sensitivity (DPI)</h2></div>
 
       <div class="surf dpi-card">
-        <div style="display:flex; align-items:center; justify-content:space-between; gap:10px;">
-          <div style="display:flex; align-items:center; gap:12px;">
-            <span style="font-size:var(--fs-label); font-weight:700; text-transform:uppercase; letter-spacing:0.06em; color:var(--t3);">DPI Speeds</span>
+        <div data-style="display:flex; align-items:center; justify-content:space-between; gap:10px;">
+          <div data-style="display:flex; align-items:center; gap:12px;">
+            <span data-style="font-size:var(--fs-label); font-weight:700; text-transform:uppercase; letter-spacing:0.06em; color:var(--t3);">DPI Speeds</span>
             <button class="mini-btn" data-add-stage ${st.dpiStages.length >= 5 ? 'disabled' : ''}>+ Add</button>
           </div>
-          <div style="display:flex; align-items:center; gap:16px; font-size:var(--fs-control); color:var(--t2);">
-            <span style="display:inline-flex; align-items:center; gap:6px;"><i style="width:9px; height:9px; border-radius:99px; background:var(--a); display:inline-block;"></i> Default</span>
-            <span style="display:inline-flex; align-items:center; gap:6px;"><i style="width:9px; height:9px; border-radius:2px; transform:rotate(45deg); background:var(--shift); display:inline-block;"></i> DPI Shift</span>
+          <div data-style="display:flex; align-items:center; gap:16px; font-size:var(--fs-control); color:var(--t2);">
+            <span data-style="display:inline-flex; align-items:center; gap:6px;"><i data-style="width:9px; height:9px; border-radius:99px; background:var(--a); display:inline-block;"></i> Default</span>
+            <span data-style="display:inline-flex; align-items:center; gap:6px;"><i data-style="width:9px; height:9px; border-radius:2px; transform:rotate(45deg); background:var(--shift); display:inline-block;"></i> DPI Shift</span>
           </div>
         </div>
 
@@ -950,44 +1047,44 @@ function renderDpiMain() {
           ${st.dpiStages.map((v, i) => {
             const sel = i === s.selectedStage, isDef = i === st.defaultStage, isShift = i === st.shiftStage;
             return `
-              <button class="dpi-pin" data-stage="${i}" style="left:${dpiPct(v)}%; z-index:${sel ? 10 : 2};">
-                <span class="dpi-pin-val mono" style="color:${sel ? 'var(--a)' : 'var(--t2)'}; text-decoration:${isDef ? 'underline' : 'none'}; text-underline-offset:3px;">${v}</span>
-                <span class="dpi-pin-dot" style="background:${isDef ? 'var(--a)' : isShift ? 'var(--shift)' : 'var(--t1)'}; border-radius:${isShift ? '3px' : '99px'}; transform:${isShift ? 'rotate(45deg)' : 'none'} ${sel ? 'scale(1.22)' : ''}; box-shadow:${sel ? '0 0 0 5px var(--a-soft)' : 'none'};"></span>
+              <button class="dpi-pin" data-stage="${i}" data-style="left:${dpiPct(v)}%; z-index:${sel ? 10 : 2};">
+                <span class="dpi-pin-val mono" data-style="color:${sel ? 'var(--a)' : 'var(--t2)'}; text-decoration:${isDef ? 'underline' : 'none'}; text-underline-offset:3px;">${v}</span>
+                <span class="dpi-pin-dot" data-style="background:${isDef ? 'var(--a)' : isShift ? 'var(--shift)' : 'var(--t1)'}; border-radius:${isShift ? '3px' : '99px'}; transform:${isShift ? 'rotate(45deg)' : 'none'} ${sel ? 'scale(1.22)' : ''}; box-shadow:${sel ? '0 0 0 5px var(--a-soft)' : 'none'};"></span>
               </button>`;
           }).join('')}
         </div>
 
         <div class="dpi-ticks mono">
           ${[100,400,800,1600,3200,6400,12800,25600].map((t, idx, arr) => `
-            <span class="dpi-tick" style="left:${dpiPct(t)}%; transform:${idx === 0 ? 'none' : idx === arr.length - 1 ? 'translateX(-100%)' : 'translateX(-50%)'};">${t >= 1000 ? (t / 1000) + 'k' : t}</span>
+            <span class="dpi-tick" data-style="left:${dpiPct(t)}%; transform:${idx === 0 ? 'none' : idx === arr.length - 1 ? 'translateX(-100%)' : 'translateX(-50%)'};">${t >= 1000 ? (t / 1000) + 'k' : t}</span>
           `).join('')}
         </div>
 
         <div class="dpi-controls">
           <div class="nudge-group" data-wheel-dpi>
             <button class="nudge-btn mono" data-nudge="-50">−50</button>
-            <div style="padding:0 10px; display:flex; align-items:baseline; gap:4px;">
+            <div data-style="padding:0 10px; display:flex; align-items:baseline; gap:4px;">
               <input type="number" class="dpi-direct-input mono" data-dpi-input min="100" max="25600" step="50" value="${curDpi}" title="Type exact DPI or scroll wheel" />
-              <span class="mono" style="font-size:var(--fs-label); color:var(--t3);">DPI</span>
+              <span class="mono" data-style="font-size:var(--fs-label); color:var(--t3);">DPI</span>
             </div>
             <button class="nudge-btn mono" data-nudge="50">+50</button>
           </div>
 
-          <div style="display:flex; align-items:center; gap:8px;">
-            <button class="mini-btn" data-set-def style="background:${s.selectedStage === st.defaultStage ? 'var(--a)' : 'var(--bg-canvas)'}; color:${s.selectedStage === st.defaultStage ? 'var(--a-fg)' : 'var(--t2)'};">Default</button>
-            <button class="mini-btn" data-set-shift style="background:${s.selectedStage === st.shiftStage ? 'var(--shift)' : 'var(--bg-canvas)'}; color:${s.selectedStage === st.shiftStage ? '#181207' : 'var(--t2)'};">DPI Shift</button>
+          <div data-style="display:flex; align-items:center; gap:8px;">
+            <button class="mini-btn" data-set-def data-style="background:${s.selectedStage === st.defaultStage ? 'var(--a)' : 'var(--bg-canvas)'}; color:${s.selectedStage === st.defaultStage ? 'var(--a-fg)' : 'var(--t2)'};">Default</button>
+            <button class="mini-btn" data-set-shift data-style="background:${s.selectedStage === st.shiftStage ? 'var(--shift)' : 'var(--bg-canvas)'}; color:${s.selectedStage === st.shiftStage ? '#181207' : 'var(--t2)'};">DPI Shift</button>
             ${canUndoRemove
               ? `<button class="mini-btn undo" data-undo="dpiRemove">↶ Undo</button>`
-              : `<button class="icon-del-btn" data-del-stage ${st.dpiStages.length < 2 ? 'disabled' : ''} title="Remove DPI stage" style="width:32px; height:32px;">${ICONS.trash.replace(/width="16" height="16"/g, 'width="14" height="14"')}</button>`}
+              : `<button class="icon-del-btn" data-del-stage ${st.dpiStages.length < 2 ? 'disabled' : ''} title="Remove DPI stage" data-style="width:32px; height:32px;">${ICONS.trash.replace(/width="16" height="16"/g, 'width="14" height="14"')}</button>`}
           </div>
         </div>
       </div>
 
-      <div class="surf" style="border-radius:16px; padding:16px 24px; display:flex; align-items:center; justify-content:space-between; gap:12px;">
-        <span style="font-size:var(--fs-section); font-weight:600;">Report Rate</span>
-        <div style="display:inline-flex; gap:4px; padding:4px; border-radius:11px; background:var(--bg-canvas);">
+      <div class="surf" data-style="border-radius:16px; padding:16px 24px; display:flex; align-items:center; justify-content:space-between; gap:12px;">
+        <span data-style="font-size:var(--fs-section); font-weight:600;">Report Rate</span>
+        <div data-style="display:inline-flex; gap:4px; padding:4px; border-radius:11px; background:var(--bg-canvas);">
           ${RATES.map(hz => `
-            <button data-rate="${hz}" class="mono" style="padding:7px 14px; border-radius:8px; font-size:var(--fs-control); font-weight:600; background:${st.reportRateHz === hz ? 'var(--a)' : 'transparent'}; color:${st.reportRateHz === hz ? 'var(--a-fg)' : 'var(--t2)'};">${hz} Hz</button>
+            <button data-rate="${hz}" class="mono" data-style="padding:7px 14px; border-radius:8px; font-size:var(--fs-control); font-weight:600; background:${st.reportRateHz === hz ? 'var(--a)' : 'transparent'}; color:${st.reportRateHz === hz ? 'var(--a-fg)' : 'var(--t2)'};">${hz} Hz</button>
           `).join('')}
         </div>
       </div>
@@ -1000,15 +1097,15 @@ function zoneColorHex(z) {
 function lightingMouseSvg() {
   const z0 = state.settings.lighting[0], z1 = state.settings.lighting[1];
   const ledAttr = (z, idx) => {
-    const op = Math.max(0.15, (z.brightness ?? 100) / 100);
+    const op = (z.kind === 'breathing' || z.kind === 'cycle') ? Math.max(0.15, (z.brightness ?? 100) / 100) : 1;
     const col = zoneColorHex(z);
-    if (z.kind === 'off') return `fill="#252830" data-zone="${idx}" style="cursor:pointer;"`;
-    if (z.kind === 'fixed') return `fill="${col}" fill-opacity="${op}" data-zone="${idx}" style="cursor:pointer;"`;
-    if (z.kind === 'breathing') return `fill="${col}" data-zone="${idx}" class="led-breath" style="cursor:pointer; --dur:${(z.periodMs || 4000) / 1000}s; --max-op:${op}"`;
-    return `fill="#5b9bf8" data-zone="${idx}" class="led-cycle" style="cursor:pointer; --dur:${(z.periodMs || 8000) / 1000}s; --max-op:${op}"`;
+    if (z.kind === 'off') return `fill="#252830" data-zone="${idx}" data-style="cursor:pointer;"`;
+    if (z.kind === 'fixed') return `fill="${col}" fill-opacity="${op}" data-zone="${idx}" data-style="cursor:pointer;"`;
+    if (z.kind === 'breathing') return `fill="${col}" data-zone="${idx}" class="led-breath" data-style="cursor:pointer; --dur:${(z.periodMs || 4000) / 1000}s; --max-op:${op}"`;
+    return `fill="#5b9bf8" data-zone="${idx}" class="led-cycle" data-style="cursor:pointer; --dur:${(z.periodMs || 8000) / 1000}s; --max-op:${op}"`;
   };
   return `
-  <svg viewBox="0 0 210 310" style="width:185px; height:auto;" fill="none">
+  <svg viewBox="0 0 210 310" data-light-preview data-style="width:185px; height:auto;" fill="none">
     <path d="M105 18 C73 18 54 36 50 68 L44 132 C38 142 29 156 29 173 C29 194 40 205 46 218 L50 245 C56 284 77 302 106 302 C138 302 158 282 164 242 L166 160 C166 108 164 72 158 46 C152 26 132 18 105 18 Z"
           fill="#191b20" stroke="rgba(255,255,255,0.16)" stroke-width="1.5"/>
     <path d="M102 21 C78 21 62 36 56 64 L53 122 L99 122 L99 21 Z" fill="#23262d" stroke="rgba(255,255,255,0.14)" stroke-width="1.2"/>
@@ -1029,70 +1126,70 @@ function renderLightingMain() {
   const hex = zoneColorHex(z);
   const hasColor = z.kind === 'fixed' || z.kind === 'breathing';
   const hasRate = z.kind === 'breathing' || z.kind === 'cycle';
-  const hasBright = z.kind !== 'off';
+  const hasBright = z.kind === 'breathing' || z.kind === 'cycle'; // Fixed has no brightness byte
   const bright = z.brightness ?? 100;
   const rate = z.periodMs ?? 5000;
   const canUndoSync = Boolean(s.undo.syncZones);
   return `
-    <div style="display:flex; flex-direction:column; gap:16px; height:100%; min-height:0;">
+    <div data-style="display:flex; flex-direction:column; gap:16px; height:100%; min-height:0;">
       <div class="page-head"><h2 class="page-title">Lighting</h2></div>
-      <div style="display:grid; grid-template-columns:5fr 7fr; gap:16px; flex:1; min-height:0;">
-        <div class="surf" style="border-radius:16px; padding:20px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:16px;">
+      <div data-style="display:grid; grid-template-columns:5fr 7fr; gap:16px; flex:1; min-height:0;">
+        <div class="surf" data-style="border-radius:16px; padding:20px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:16px;">
           ${lightingMouseSvg()}
-          <div style="display:flex; gap:8px;">
+          <div data-style="display:flex; gap:8px;">
             ${[0, 1].map(i => {
               const zn = s.settings.lighting[i];
               return `
-                <button data-zone="${i}" style="padding:7px 12px; border-radius:9px; font-size:var(--fs-control); font-weight:600; display:inline-flex; align-items:center; gap:8px; background:${i === s.selectedZone ? 'var(--bg-elev)' : 'var(--bg-canvas)'}; color:${i === s.selectedZone ? 'var(--t1)' : 'var(--t3)'};">
-                  <span style="width:9px; height:9px; border-radius:99px; background:${zn.kind === 'off' ? '#323640' : zoneColorHex(zn)};"></span>
+                <button data-zone="${i}" data-style="padding:7px 12px; border-radius:9px; font-size:var(--fs-control); font-weight:600; display:inline-flex; align-items:center; gap:8px; background:${i === s.selectedZone ? 'var(--bg-elev)' : 'var(--bg-canvas)'}; color:${i === s.selectedZone ? 'var(--t1)' : 'var(--t3)'};">
+                  <span data-style="width:9px; height:9px; border-radius:99px; background:${zn.kind === 'off' ? '#323640' : zoneColorHex(zn)};"></span>
                   <span>Zone ${i + 1}</span>
                 </button>`;
             }).join('')}
           </div>
         </div>
 
-        <div class="surf" style="border-radius:16px; padding:22px; display:flex; flex-direction:column; justify-content:space-between;">
-          <div style="display:flex; flex-direction:column; gap:20px;">
-            <div style="display:grid; grid-template-columns:1fr 1fr; gap:4px; padding:4px; border-radius:11px; background:var(--bg-canvas);">
+        <div class="surf" data-style="border-radius:16px; padding:22px; display:flex; flex-direction:column; justify-content:space-between;">
+          <div data-style="display:flex; flex-direction:column; gap:20px;">
+            <div data-style="display:grid; grid-template-columns:1fr 1fr; gap:4px; padding:4px; border-radius:11px; background:var(--bg-canvas);">
               ${[0, 1].map(i => `
-                <button data-zone="${i}" style="padding:8px 0; border-radius:8px; font-size:var(--fs-control); font-weight:600; background:${i === s.selectedZone ? 'var(--a)' : 'transparent'}; color:${i === s.selectedZone ? 'var(--a-fg)' : 'var(--t2)'};">Zone ${i + 1}</button>
+                <button data-zone="${i}" data-style="padding:8px 0; border-radius:8px; font-size:var(--fs-control); font-weight:600; background:${i === s.selectedZone ? 'var(--a)' : 'transparent'}; color:${i === s.selectedZone ? 'var(--a-fg)' : 'var(--t2)'};">Zone ${i + 1}</button>
               `).join('')}
             </div>
 
-            <div style="display:flex; flex-direction:column; gap:8px;">
-              <span style="font-size:var(--fs-label); font-weight:700; text-transform:uppercase; letter-spacing:0.06em; color:var(--t3);">Effect</span>
-              <div style="display:grid; grid-template-columns:repeat(4,1fr); gap:4px; padding:4px; border-radius:11px; background:var(--bg-canvas);">
+            <div data-style="display:flex; flex-direction:column; gap:8px;">
+              <span data-style="font-size:var(--fs-label); font-weight:700; text-transform:uppercase; letter-spacing:0.06em; color:var(--t3);">Effect</span>
+              <div data-style="display:grid; grid-template-columns:repeat(4,1fr); gap:4px; padding:4px; border-radius:11px; background:var(--bg-canvas);">
                 ${[['off','Off'],['fixed','Fixed'],['breathing','Breathing'],['cycle','Cycle']].map(([id, lbl]) => `
-                  <button data-effect="${id}" style="padding:8px 0; border-radius:8px; font-size:var(--fs-control); font-weight:600; background:${z.kind === id ? 'var(--a)' : 'transparent'}; color:${z.kind === id ? 'var(--a-fg)' : 'var(--t2)'};">${lbl}</button>
+                  <button data-effect="${id}" data-style="padding:8px 0; border-radius:8px; font-size:var(--fs-control); font-weight:600; background:${z.kind === id ? 'var(--a)' : 'transparent'}; color:${z.kind === id ? 'var(--a-fg)' : 'var(--t2)'};">${lbl}</button>
                 `).join('')}
               </div>
             </div>
 
-            <div style="display:flex; flex-direction:column; gap:10px; opacity:${hasColor ? 1 : 0.45}; transition:opacity 140ms;">
-              <div style="display:flex; justify-content:space-between;"><span style="font-size:var(--fs-label); font-weight:700; text-transform:uppercase; letter-spacing:0.06em; color:var(--t3);">Colour</span><span class="mono" style="font-size:var(--fs-control); color:var(--t2);">${z.kind === 'cycle' ? 'Rainbow Cycle' : z.kind === 'off' ? 'Off' : hex}</span></div>
-              <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
-                ${LIGHT_SWATCHES.map(c => `<button data-lcolor="${c}" style="width:28px; height:28px; border-radius:99px; background:${c}; outline:${hasColor && hex === c.toUpperCase() ? '2px solid var(--a)' : 'none'}; outline-offset:2px;"></button>`).join('')}
-                <label title="Custom colour" style="width:28px; height:28px; border-radius:99px; background:conic-gradient(#ef4444, #eab308, #22c55e, #3b82f6, #a855f7, #ef4444); display:inline-flex; align-items:center; justify-content:center; cursor:pointer; position:relative; overflow:hidden;">
-                  <input type="color" data-lcolor-custom value="${hex}" style="opacity:0; position:absolute; inset:0; width:100%; height:100%; cursor:pointer;" />
+            <div data-style="display:flex; flex-direction:column; gap:10px; opacity:${hasColor ? 1 : 0.45}; transition:opacity 140ms;">
+              <div data-style="display:flex; justify-content:space-between;"><span data-style="font-size:var(--fs-label); font-weight:700; text-transform:uppercase; letter-spacing:0.06em; color:var(--t3);">Colour</span><span class="mono" data-style="font-size:var(--fs-control); color:var(--t2);">${z.kind === 'cycle' ? 'Rainbow Cycle' : z.kind === 'off' ? 'Off' : hex}</span></div>
+              <div data-style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+                ${LIGHT_SWATCHES.map(c => `<button data-lcolor="${c}" data-style="width:28px; height:28px; border-radius:99px; background:${c}; outline:${hasColor && hex === c.toUpperCase() ? '2px solid var(--a)' : 'none'}; outline-offset:2px;"></button>`).join('')}
+                <label title="Custom colour" data-style="width:28px; height:28px; border-radius:99px; background:conic-gradient(#ef4444, #eab308, #22c55e, #3b82f6, #a855f7, #ef4444); display:inline-flex; align-items:center; justify-content:center; cursor:pointer; position:relative; overflow:hidden;">
+                  <input type="color" data-lcolor-custom value="${hex}" data-style="opacity:0; position:absolute; inset:0; width:100%; height:100%; cursor:pointer;" />
                 </label>
               </div>
             </div>
 
-            <div style="display:flex; flex-direction:column; gap:16px;">
-              <div style="display:flex; flex-direction:column; gap:6px; opacity:${hasBright ? 1 : 0.4}; transition:opacity 140ms;">
-                <div style="display:flex; justify-content:space-between;"><span style="font-size:var(--fs-label); font-weight:700; text-transform:uppercase; letter-spacing:0.06em; color:var(--t3);">Effect Brightness</span><span class="mono" style="font-size:var(--fs-control); font-weight:600;">${hasBright ? bright + '%' : '—'}</span></div>
+            <div data-style="display:flex; flex-direction:column; gap:16px;">
+              <div data-style="display:flex; flex-direction:column; gap:6px; opacity:${hasBright ? 1 : 0.4}; transition:opacity 140ms;">
+                <div data-style="display:flex; justify-content:space-between;"><span data-style="font-size:var(--fs-label); font-weight:700; text-transform:uppercase; letter-spacing:0.06em; color:var(--t3);">Effect Brightness</span><span class="mono" data-style="font-size:var(--fs-control); font-weight:600;">${hasBright ? bright + '%' : '—'}</span></div>
                 <input type="range" data-lbright min="1" max="100" step="1" value="${bright}" ${hasBright ? '' : 'disabled'} />
               </div>
-              <div style="display:flex; flex-direction:column; gap:6px; opacity:${hasRate ? 1 : 0.4}; transition:opacity 140ms;">
-                <div style="display:flex; justify-content:space-between;"><span style="font-size:var(--fs-label); font-weight:700; text-transform:uppercase; letter-spacing:0.06em; color:var(--t3);">Effect Rate</span><span class="mono" style="font-size:var(--fs-control); font-weight:600;">${hasRate ? rate + ' ms' : '—'}</span></div>
+              <div data-style="display:flex; flex-direction:column; gap:6px; opacity:${hasRate ? 1 : 0.4}; transition:opacity 140ms;">
+                <div data-style="display:flex; justify-content:space-between;"><span data-style="font-size:var(--fs-label); font-weight:700; text-transform:uppercase; letter-spacing:0.06em; color:var(--t3);">Effect Rate</span><span class="mono" data-style="font-size:var(--fs-control); font-weight:600;">${hasRate ? rate + ' ms' : '—'}</span></div>
                 <input type="range" data-lrate min="1000" max="20000" step="1000" value="${rate}" ${hasRate ? '' : 'disabled'} />
               </div>
             </div>
           </div>
 
           ${canUndoSync
-            ? `<button data-undo="syncZones" class="mini-btn undo" style="width:100%; padding:10px; text-transform:uppercase; letter-spacing:0.06em;">↶ Undo Sync</button>`
-            : `<button data-sync-zones class="mini-btn" style="width:100%; padding:10px; text-transform:uppercase; letter-spacing:0.06em;">Sync Lighting Zones</button>`}
+            ? `<button data-undo="syncZones" class="mini-btn undo" data-style="width:100%; padding:10px; text-transform:uppercase; letter-spacing:0.06em;">↶ Undo Sync</button>`
+            : `<button data-sync-zones class="mini-btn" data-style="width:100%; padding:10px; text-transform:uppercase; letter-spacing:0.06em;">Sync Lighting Zones</button>`}
         </div>
       </div>
     </div>`;
@@ -1100,30 +1197,30 @@ function renderLightingMain() {
 
 function renderSettingsMain() {
   const s = state;
-  const curAccentHex = (s.accent === 'custom' ? s.customAccentHex : (ACCENTS.find(x => x.id === s.accent)?.c || '#5b9bf8')).toUpperCase();
+  const curAccentHex = resolveAccent().c.toUpperCase();
   const unifiedBackups = [
-    ...s.backups.map(b => ({ kind: 'profile', label: `Profile ${b.address}`, savedAt: b.savedAt, file: b.file, address: b.address })),
+    ...s.backups.map(b => ({ kind: 'profile', label: profileName(b.address), savedAt: b.savedAt, file: b.file, address: b.address })),
     ...s.macroBackups.map(b => ({ kind: 'macro', label: `Macro: ${b.name || `Slot ${b.sector}`}`, savedAt: b.savedAt, file: b.file })),
   ].sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0)).slice(0, 8);
   const latestForActive = s.backups.find(b => b.address === s.address);
 
   return `
-    <div style="display:flex; flex-direction:column; gap:14px; height:100%; overflow-y:auto; padding-right:4px;">
+    <div data-style="display:flex; flex-direction:column; gap:14px; height:100%; overflow-y:auto; padding-right:4px;">
       <div class="page-head"><h2 class="page-title">Settings</h2></div>
 
       ${s.writableSlots.length > 1 ? `
-        <div class="surf" style="border-radius:16px; padding:16px 20px; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px;">
-          <span style="font-size:var(--fs-section); font-weight:600;">Duplicate Profile</span>
-          <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
-            <div style="display:inline-flex; gap:4px; padding:4px; border-radius:10px; background:var(--bg-canvas);">
+        <div class="surf" data-style="border-radius:16px; padding:16px 20px; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px;">
+          <span data-style="font-size:var(--fs-section); font-weight:600;">Duplicate Profile</span>
+          <div data-style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+            <div data-style="display:inline-flex; gap:4px; padding:4px; border-radius:10px; background:var(--bg-canvas);">
               ${s.writableSlots.map((addr, i) => `
-                <button data-copy-from-btn="${addr}" class="mono" style="padding:5px 10px; border-radius:7px; font-size:var(--fs-control); font-weight:600; background:${s.copyFrom === addr ? 'var(--a)' : 'transparent'}; color:${s.copyFrom === addr ? 'var(--a-fg)' : 'var(--t2)'};">P${i + 1}</button>
+                <button data-copy-from-btn="${addr}" class="mono" data-style="padding:5px 10px; border-radius:7px; font-size:var(--fs-control); font-weight:600; background:${s.copyFrom === addr ? 'var(--a)' : 'transparent'}; color:${s.copyFrom === addr ? 'var(--a-fg)' : 'var(--t2)'};">P${i + 1}</button>
               `).join('')}
             </div>
-            <span style="color:var(--t3); font-weight:700;">→</span>
-            <div style="display:inline-flex; gap:4px; padding:4px; border-radius:10px; background:var(--bg-canvas);">
+            <span data-style="color:var(--t3); font-weight:700;">→</span>
+            <div data-style="display:inline-flex; gap:4px; padding:4px; border-radius:10px; background:var(--bg-canvas);">
               ${s.writableSlots.map((addr, i) => `
-                <button data-copy-to-btn="${addr}" class="mono" style="padding:5px 10px; border-radius:7px; font-size:var(--fs-control); font-weight:600; background:${s.copyTo === addr ? 'var(--a)' : 'transparent'}; color:${s.copyTo === addr ? 'var(--a-fg)' : 'var(--t2)'};">P${i + 1}</button>
+                <button data-copy-to-btn="${addr}" class="mono" data-style="padding:5px 10px; border-radius:7px; font-size:var(--fs-control); font-weight:600; background:${s.copyTo === addr ? 'var(--a)' : 'transparent'}; color:${s.copyTo === addr ? 'var(--a-fg)' : 'var(--t2)'};">P${i + 1}</button>
               `).join('')}
             </div>
             <button data-do-copy-profile class="mini-btn accent" ${s.copyFrom === s.copyTo ? 'disabled' : ''}>Copy</button>
@@ -1131,74 +1228,105 @@ function renderSettingsMain() {
         </div>
       ` : ''}
 
-      <div class="surf" style="border-radius:16px; padding:16px 20px; display:flex; align-items:center; justify-content:space-between; gap:12px;">
-        <span style="font-size:var(--fs-section); font-weight:600;">Accent Colour</span>
-        <div style="display:flex; align-items:center; gap:10px;">
-          ${ACCENTS.map(x => `<button data-accent="${x.id}" title="${x.name}" style="width:24px; height:24px; border-radius:99px; background:${x.c}; outline:${s.accent === x.id ? '2px solid #f0f1f5' : 'none'}; outline-offset:2px;"></button>`).join('')}
-          <label title="Custom colour" style="width:24px; height:24px; border-radius:99px; background:conic-gradient(#ef4444, #eab308, #22c55e, #3b82f6, #a855f7, #ef4444); outline:${s.accent === 'custom' ? '2px solid #f0f1f5' : 'none'}; outline-offset:2px; cursor:pointer; position:relative; overflow:hidden; flex-shrink:0;">
-            <input type="color" data-accent-custom value="${curAccentHex}" style="opacity:0; position:absolute; inset:0; width:100%; height:100%; cursor:pointer;" />
+      <div class="surf" data-style="border-radius:16px; padding:16px 20px; display:flex; align-items:center; justify-content:space-between; gap:12px;">
+        <span data-style="font-size:var(--fs-section); font-weight:600;">Accent Colour</span>
+        <div data-style="display:flex; align-items:center; gap:10px;">
+          ${ACCENTS.map(x => `<button data-accent="${x.id}" title="${x.name}" data-style="width:24px; height:24px; border-radius:99px; background:${x.c}; outline:${s.accent === x.id ? '2px solid #f0f1f5' : 'none'}; outline-offset:2px;"></button>`).join('')}
+          <label title="Custom colour" data-style="width:24px; height:24px; border-radius:99px; background:conic-gradient(#ef4444, #eab308, #22c55e, #3b82f6, #a855f7, #ef4444); outline:${s.accent === 'custom' ? '2px solid #f0f1f5' : 'none'}; outline-offset:2px; cursor:pointer; position:relative; overflow:hidden; flex-shrink:0;">
+            <input type="color" data-accent-custom value="${curAccentHex}" data-style="opacity:0; position:absolute; inset:0; width:100%; height:100%; cursor:pointer;" />
           </label>
           <input type="text" data-accent-hex maxlength="7" value="${curAccentHex}"
-            class="mono" style="width:76px; padding:5px 8px; border-radius:8px; background:var(--bg-canvas); color:var(--t1); font-size:var(--fs-label); font-weight:600; text-align:center;" />
+            class="mono" data-style="width:76px; padding:5px 8px; border-radius:8px; background:var(--bg-canvas); color:var(--t1); font-size:var(--fs-label); font-weight:600; text-align:center;" />
         </div>
       </div>
 
-      <div class="surf" style="border-radius:16px; padding:16px 20px; display:flex; align-items:center; justify-content:space-between;">
-        <span style="font-size:var(--fs-section); font-weight:600;">Sound Effects</span>
+      <div class="surf" data-style="border-radius:16px; padding:16px 20px; display:flex; align-items:center; justify-content:space-between;">
+        <span data-style="font-size:var(--fs-section); font-weight:600;">Sound Effects</span>
         <button data-toggle-sound class="toggle-pill ${s.soundOn ? 'on' : ''}" title="Toggle UI sound effects"></button>
       </div>
 
-      <div class="surf" style="border-radius:16px; padding:16px 20px; display:flex; align-items:center; justify-content:space-between;">
-        <span style="font-size:var(--fs-section); font-weight:600;">Device Connection</span>
-        <button data-refresh class="mini-btn" style="padding:7px 14px;">Refresh Mouse</button>
+      <div class="surf" data-style="border-radius:16px; padding:16px 20px; display:flex; align-items:center; justify-content:space-between;">
+        <span data-style="font-size:var(--fs-section); font-weight:600;">Device Connection</span>
+        <button data-refresh class="mini-btn" data-style="padding:7px 14px;">Refresh Mouse</button>
       </div>
 
-      <div class="surf" style="border-radius:16px; padding:18px 20px; display:flex; flex-direction:column; gap:10px;">
-        <div style="display:flex; align-items:center; justify-content:space-between; gap:10px;">
+      <div class="surf" data-style="border-radius:16px; padding:18px 20px; display:flex; flex-direction:column; gap:10px;">
+        <div data-style="display:flex; align-items:center; justify-content:space-between; gap:10px;">
           <div>
-            <div style="font-size:var(--fs-section); font-weight:600;">Restore Points</div>
-            <div style="font-size:var(--fs-label); color:var(--t3); margin-top:2px;">Saved automatically before every write to your mouse.</div>
+            <div data-style="font-size:var(--fs-section); font-weight:600;">Restore Points</div>
+            <div data-style="font-size:var(--fs-label); color:var(--t3); margin-top:2px;">Saved automatically before every write to your mouse.</div>
           </div>
           ${latestForActive ? `<button data-restore-backup="${esc(latestForActive.file)}" class="mini-btn accent">Restore Previous</button>` : ''}
         </div>
-        ${unifiedBackups.length === 0 ? `<div style="font-size:var(--fs-control); color:var(--t3);">No restore points yet.</div>` : unifiedBackups.map(bk => `
-          <div style="padding:10px 14px; border-radius:11px; background:var(--bg-canvas); display:flex; align-items:center; justify-content:space-between;">
-            <div style="display:flex; align-items:center; gap:10px;">
-              <span style="font-size:var(--fs-control); font-weight:600;">${esc(bk.label)}</span>
-              <span class="mono" style="font-size:var(--fs-label); color:var(--t3);">${formatRelativeWhen(bk.savedAt)}</span>
+        ${unifiedBackups.length === 0 ? `<div data-style="font-size:var(--fs-control); color:var(--t3);">No restore points yet.</div>` : unifiedBackups.map(bk => `
+          <div data-style="padding:10px 14px; border-radius:11px; background:var(--bg-canvas); display:flex; align-items:center; justify-content:space-between;">
+            <div data-style="display:flex; align-items:center; gap:10px;">
+              <span data-style="font-size:var(--fs-control); font-weight:600;">${esc(bk.label)}</span>
+              <span class="mono" data-style="font-size:var(--fs-label); color:var(--t3);">${formatRelativeWhen(bk.savedAt)}</span>
             </div>
             <button ${bk.kind === 'profile' ? `data-restore-backup="${esc(bk.file)}"` : `data-restore-macro-backup="${esc(bk.file)}"`} class="mini-btn">Restore</button>
           </div>`).join('')}
       </div>
 
-      <div class="surf" style="border-radius:16px; padding:18px 20px; display:flex; flex-direction:column; gap:10px;">
-        <div style="display:flex; align-items:center; justify-content:space-between;">
-          <span style="font-size:var(--fs-section); font-weight:600;">Raw Profile Sector</span>
+      <div class="surf" data-style="border-radius:16px; padding:18px 20px; display:flex; flex-direction:column; gap:10px;">
+        <div data-style="display:flex; align-items:center; justify-content:space-between;">
+          <span data-style="font-size:var(--fs-section); font-weight:600;">Raw Profile Sector</span>
           <button data-toggle-raw class="mini-btn">${s.showRaw ? 'Hide' : 'Show'}</button>
         </div>
-        ${s.showRaw ? `<pre class="mono" style="font-size:11px; line-height:1.7; color:var(--t2); background:var(--bg-canvas); padding:14px; border-radius:11px; overflow-x:auto; margin:0;">${esc(formatRawHex(s.raw))}</pre>` : ''}
+        ${s.showRaw ? `<pre class="mono" data-style="font-size:11px; line-height:1.7; color:var(--t2); background:var(--bg-canvas); padding:14px; border-radius:11px; overflow-x:auto; margin:0;">${esc(formatRawHex(s.raw))}</pre>` : ''}
       </div>
     </div>`;
 }
 
-function render() {
+function applyAccent() {
   const a = resolveAccent();
   const r = document.documentElement.style;
   r.setProperty('--a', a.c);
   r.setProperty('--a-fg', a.fg);
   r.setProperty('--a-soft', a.soft);
   r.setProperty('--a-ring', a.ring);
+}
+
+// The desktop app's CSP (style-src 'self') drops inline style="" attributes, so templates
+// write data-style="" and it is applied here through the CSSOM, which CSP allows.
+function applyInlineStyles(root) {
+  if (root.dataset?.style !== undefined) root.style.cssText = root.dataset.style;
+  root.querySelectorAll('[data-style]').forEach(el => { el.style.cssText = el.dataset.style; });
+}
+
+// While a slider is dragged or a colour picker is open, a full render would replace that
+// control and end the drag; renders asked for meanwhile run when it is let go.
+let holdRenderFor = null;
+let renderHeld = false;
+let historyPushedForInput = false;
+function releaseRenderHold() {
+  const was = holdRenderFor;
+  holdRenderFor = null;
+  historyPushedForInput = false;
+  const wasHeld = renderHeld;
+  renderHeld = false;
+  if (was?.matches?.('[data-lcolor-custom]') && state.settings && state.base && !equal(state.settings, state.base)) {
+    scheduleAutoSave();
+  } else if (wasHeld) {
+    render();
+  }
+}
+
+function render() {
+  if (holdRenderFor && document.contains(holdRenderFor)) { renderHeld = true; return; }
+  holdRenderFor = null;
+  applyAccent();
 
   const s = state;
   let mainHtml = '';
   if (s.loading) {
-    mainHtml = `<div class="empty-stage"><div style="font-size:var(--fs-section); color:var(--t2);">Connecting to mouse…</div></div>`;
+    mainHtml = `<div class="empty-stage"><div data-style="font-size:var(--fs-section); color:var(--t2);">Connecting to mouse…</div></div>`;
   } else if (!s.connected || !s.settings) {
     mainHtml = `
       <div class="empty-stage">
         <h2 class="page-title">G502 HERO not connected</h2>
-        <div style="font-size:var(--fs-body); color:var(--t3); max-width:420px;">${esc(s.errorText || 'Plug in your mouse over USB and close Logitech G Hub.')}</div>
-        <button data-refresh class="mini-btn accent" style="padding:9px 18px;">Refresh Mouse</button>
+        <div data-style="font-size:var(--fs-body); color:var(--t3); max-width:420px;">${esc(s.errorText || 'Plug in your mouse over USB and close Logitech G Hub.')}</div>
+        <button data-refresh class="mini-btn accent" data-style="padding:9px 18px;">Refresh Mouse</button>
       </div>`;
   } else if (s.tab === 'dpi') {
     mainHtml = renderDpiMain();
@@ -1214,7 +1342,8 @@ function render() {
     ? `<div class="banner"><span>G Hub is controlling the mouse, so onboard profiles are inactive.</span><button data-use-onboard class="mini-btn accent">Use Onboard Memory</button></div>`
     : '';
 
-  document.getElementById('mount').innerHTML = `
+  const mount = document.getElementById('mount');
+  mount.innerHTML = `
     <div class="win">
       <aside class="sidebar">
         <div>
@@ -1224,12 +1353,12 @@ function render() {
                 <span class="status-dot ${s.loading ? 'wait' : s.connected ? '' : 'off'}"></span>
                 <span>${esc(s.info?.name?.replace(' (sample)', '') || 'G502 HERO')}${isPreview ? ' · Sample' : ''}</span>
               </div>
-              <span class="save-status mono" style="color:${s.saveState === 'error' ? '#f87171' : s.saveState === 'saving' ? 'var(--a)' : 'var(--t3)'};">
+              <span class="save-status mono" data-style="color:${s.saveState === 'error' ? '#f87171' : s.saveState === 'saving' ? 'var(--a)' : 'var(--t3)'};">
                 ${s.saveState === 'saving' ? 'Saving…' : s.saveState === 'error' ? 'Error' : 'Saved'}
               </span>
             </div>
             ${s.connected ? `
-              <div class="profile-seg" style="grid-template-columns:repeat(${s.writableSlots.length}, 1fr);">
+              <div class="profile-seg" data-style="grid-template-columns:repeat(${s.writableSlots.length}, 1fr);">
                 ${s.writableSlots.map((addr, idx) => `
                   <button class="profile-btn ${s.address === addr ? 'active' : ''}" data-profile="${addr}" title="Profile ${idx + 1} (Alt+${idx + 1})">
                     ${profileLabel(idx + 1, s.writableSlots.length)}
@@ -1268,7 +1397,7 @@ function render() {
       </main>
 
       ${s.ctxMenu ? `
-        <div class="ctx-menu" style="left:${s.ctxMenu.x}px; top:${s.ctxMenu.y}px;">
+        <div class="ctx-menu" data-style="left:${s.ctxMenu.x}px; top:${s.ctxMenu.y}px;">
           ${s.ctxMenu.type === 'macro' ? `
             <button class="ctx-item" data-ctx-macro="edit">Edit Macro</button>
             <button class="ctx-item" data-ctx-macro="duplicate">Duplicate</button>
@@ -1286,13 +1415,13 @@ function render() {
             <div class="ctx-sep"></div>
             <button class="ctx-item danger" data-ctx-dpi="remove" ${s.settings.dpiStages.length < 2 ? 'disabled' : ''}>Remove Stage</button>
           ` : s.ctxMenu.type === 'profile' ? `
-            <button class="ctx-item" data-ctx-profile="switch">Switch to Profile ${s.ctxMenu.addr}</button>
-            ${s.ctxMenu.addr !== s.address ? `<button class="ctx-item" data-ctx-profile="overwrite">Copy Current → Profile ${s.ctxMenu.addr}</button>` : ''}
+            <button class="ctx-item" data-ctx-profile="switch">Switch to ${profileName(s.ctxMenu.addr)}</button>
+            ${s.ctxMenu.addr !== s.address ? `<button class="ctx-item" data-ctx-profile="overwrite">Copy Current → ${profileName(s.ctxMenu.addr)}</button>` : ''}
           ` : s.ctxMenu.type === 'zone' ? `
             <button class="ctx-item" data-ctx-zone="sync">Sync to Other Zone</button>
             <button class="ctx-item danger" data-ctx-zone="off">Turn Off</button>
           ` : `
-            <button class="ctx-item" data-ctx-action="copy"><span>Copy Bind</span><span class="mono" style="font-size:11px; color:var(--t3);">${esc(SLOT_META[s.ctxMenu.slot].short)}</span></button>
+            <button class="ctx-item" data-ctx-action="copy"><span>Copy Bind</span><span class="mono" data-style="font-size:11px; color:var(--t3);">${esc(SLOT_META[s.ctxMenu.slot].short)}</span></button>
             <button class="ctx-item" data-ctx-action="paste" ${s.copiedBind ? '' : 'disabled'}><span>Paste Bind</span></button>
             <div class="ctx-sep"></div>
             <button class="ctx-item" data-ctx-action="reset">Reset to Default</button>
@@ -1305,12 +1434,12 @@ function render() {
 
       ${s.showShortcuts ? `
         <div class="shortcut-backdrop" data-close-shortcuts>
-          <div class="shortcut-card" onclick="event.stopPropagation()">
-            <div style="display:flex; align-items:center; justify-content:space-between;">
-              <span style="font-size:var(--fs-section); font-weight:700;">Keyboard Shortcuts</span>
+          <div class="shortcut-card">
+            <div data-style="display:flex; align-items:center; justify-content:space-between;">
+              <span data-style="font-size:var(--fs-section); font-weight:700;">Keyboard Shortcuts</span>
               <button class="mini-btn" data-close-shortcuts>Esc</button>
             </div>
-            <div style="display:flex; flex-direction:column; gap:10px;">
+            <div data-style="display:flex; flex-direction:column; gap:10px;">
               ${[
                 ['Cycle Tabs', 'Ctrl + Tab / Ctrl + [ ]'],
                 ['Switch Profile', 'Alt + 1 – 5'],
@@ -1332,6 +1461,7 @@ function render() {
         </div>
       ` : ''}
     </div>`;
+  applyInlineStyles(mount);
 
   requestAnimationFrame(() => {
     updateConnectors();
@@ -1343,6 +1473,70 @@ function render() {
 }
 
 /* ---- Macro Studio Helpers ---- */
+/** Drops hidden keyUp/mouseUp indices when Show Key Down / Up is off. */
+function visibleOnly(indices) {
+  const ms = state.macroStudio;
+  if (!ms || ms.meta.showDownUp) return indices;
+  return indices.filter(i => {
+    const st = ms.draft.steps[i];
+    return st && st.kind !== 'keyUp' && st.kind !== 'mouseUp';
+  });
+}
+/** Step indices to act on: with Key Down / Up hidden, each visible step brings its hidden partner. */
+function stepsToActOn(indices) {
+  const ms = state.macroStudio;
+  const out = new Set(indices);
+  if (ms && !ms.meta.showDownUp) {
+    for (const i of indices) {
+      const j = partnerStep(ms.draft.steps, i);
+      if (j >= 0) out.add(j);
+    }
+  }
+  return [...out].sort((a, b) => a - b);
+}
+function deleteSteps(indices, verb = 'Deleted') {
+  const ms = state.macroStudio;
+  const m = ms.draft;
+  const prev = clone(m.steps);
+  const del = new Set(stepsToActOn(indices));
+  const count = indices.length;
+  m.steps = m.steps.filter((_, i) => !del.has(i));
+  ms.selectedSteps = [];
+  ms.lastSelectedStep = null;
+  SFX.del();
+  showToast(`${verb} ${count} step${count > 1 ? 's' : ''}`, { undoFn: () => { m.steps = prev; render(); } });
+}
+/** Closes Macro Studio; unsaved edits can be brought back from the toast. */
+function closeMacroStudio() {
+  const ms = state.macroStudio;
+  if (!ms) return;
+  if (ms.recording) stopRecording();
+  const changed = ms.isNew ? ms.draft.steps.length > 0 : JSON.stringify({ draft: ms.draft, meta: ms.meta }) !== ms.fullSnapshot;
+  state.macroStudio = null;
+  if (changed) showToast('Discarded macro edits', { undoFn: () => { state.tab = 'buttons'; state.macroStudio = ms; render(); } });
+}
+/** Trims a name to the 32 UTF-8 bytes the mouse stores, without splitting a character. */
+function truncateUtf8(str, max = 32) {
+  const enc = new TextEncoder();
+  let out = '';
+  for (const ch of str) {
+    if (enc.encode(out + ch).length > max) break;
+    out += ch;
+  }
+  return out;
+}
+// Characters "Insert text" can type: [usage, needs Shift] (US layout).
+const SHIFTED = { '!': 'Digit1', '@': 'Digit2', '#': 'Digit3', $: 'Digit4', '%': 'Digit5', '^': 'Digit6', '&': 'Digit7', '*': 'Digit8', '(': 'Digit9', ')': 'Digit0',
+  _: 'Minus', '+': 'Equal', '{': 'BracketLeft', '}': 'BracketRight', '|': 'Backslash', ':': 'Semicolon', '"': 'Quote', '<': 'Comma', '>': 'Period', '?': 'Slash', '~': 'Backquote' };
+const PLAIN = { ' ': 'Space', '-': 'Minus', '=': 'Equal', '[': 'BracketLeft', ']': 'BracketRight', '\\': 'Backslash', ';': 'Semicolon', "'": 'Quote', ',': 'Comma', '.': 'Period', '/': 'Slash', '`': 'Backquote', '\n': 'Enter', '\t': 'Tab' };
+function charToKey(ch) {
+  if (/^[a-z]$/.test(ch)) return [KEY_USAGE[`Key${ch.toUpperCase()}`], false];
+  if (/^[A-Z]$/.test(ch)) return [KEY_USAGE[`Key${ch}`], true];
+  if (/^[0-9]$/.test(ch)) return [KEY_USAGE[`Digit${ch}`], false];
+  if (PLAIN[ch]) return [KEY_USAGE[PLAIN[ch]], false];
+  if (SHIFTED[ch]) return [KEY_USAGE[SHIFTED[ch]], true];
+  return [undefined, false];
+}
 function openMacroEditor(m, isNew = false) {
   const draft = clone(m);
   const meta = clone(macroMetaFor(m.id ?? 'new'));
@@ -1368,9 +1562,11 @@ function openMacroEditor(m, isNew = false) {
   }
 }
 
-async function saveCurrentMacro() {
+function saveCurrentMacro() { return exclusive(saveCurrentMacroNow); }
+async function saveCurrentMacroNow() {
   const ms = state.macroStudio;
   if (!ms) return;
+  if (ms.recording) stopRecording();
   const m = ms.draft;
   if (!m.name || !m.name.trim()) m.name = ms.initialName || `Macro ${state.macros.length + 1}`;
   else m.name = m.name.trim();
@@ -1399,28 +1595,33 @@ async function saveCurrentMacro() {
   }
 }
 
-async function deleteMacroById(id) {
+function deleteMacroById(id) { return exclusive(() => deleteMacroNow(id)); }
+async function deleteMacroNow(id) {
   const target = state.macros.find(x => x.id === id);
   try {
-    await api.deleteMacro(id);
+    // The backup file of exactly this erase (null when the sector was already empty).
+    const backupFile = await api.deleteMacro(id);
     state.macros = await api.listMacros();
     state.macroBackups = await api.listMacroBackups().catch(() => state.macroBackups);
     if (state.macroStudio?.draft?.id === id) state.macroStudio = null;
+    const oldMeta = state.macroMeta[id];
+    delete state.macroMeta[id]; // the sector may be reused by a different macro
+    saveMacroMeta(state.macroMeta);
     SFX.del();
-    const latestBackup = state.macroBackups.find(b => b.sector === id);
     showToast(
       target ? `Deleted "${target.name}"` : 'Macro deleted',
       {
-        undoFn: latestBackup ? async () => {
+        undoFn: typeof backupFile === 'string' ? () => exclusive(async () => {
           try {
-            await api.restoreMacroBackup(latestBackup.file);
+            await api.restoreMacroBackup(backupFile);
+            if (oldMeta) { state.macroMeta[id] = oldMeta; saveMacroMeta(state.macroMeta); }
             state.macros = await api.listMacros();
             state.macroBackups = await api.listMacroBackups().catch(() => state.macroBackups);
             showToast(`Restored "${target?.name || 'macro'}"`);
           } catch (e) {
             showToast(e?.message || String(e), { err: true });
           }
-        } : null,
+        }) : null,
       },
     );
   } catch (err) {
@@ -1455,7 +1656,9 @@ window.addEventListener('resize', updateConnectors);
 /* DPI pin & lighting slider pointer drag */
 let draggingDpiIdx = null;
 document.addEventListener('pointerdown', e => {
-  if (e.target.matches('[data-lrate], [data-lbright]')) pushHistory();
+  const live = e.target.closest('input[type="range"], input[type="color"]');
+  if (holdRenderFor && live !== holdRenderFor) releaseRenderHold();
+  if (live && !live.disabled) holdRenderFor = live;
   const pin = e.target.closest('[data-stage]');
   if (pin && state.settings) {
     pushHistory();
@@ -1477,11 +1680,23 @@ document.addEventListener('pointermove', e => {
     render();
   }
 });
-document.addEventListener('pointerup', () => {
+document.addEventListener('pointerup', e => {
+  // A colour picker stays open after the pointer is up; it lets go on 'change' instead.
+  if (holdRenderFor?.type === 'range') releaseRenderHold();
   if (draggingDpiIdx !== null) {
     draggingDpiIdx = null;
     scheduleAutoSave();
   }
+});
+document.addEventListener('pointercancel', () => {
+  if (holdRenderFor) releaseRenderHold();
+});
+window.addEventListener('blur', () => {
+  if (holdRenderFor?.type === 'range') releaseRenderHold();
+  if (state.macroStudio?.recording) releaseHeldRecording();
+});
+window.addEventListener('focus', () => {
+  if (holdRenderFor?.type === 'color') releaseRenderHold();
 });
 
 /* HTML5 Drag & Drop */
@@ -1585,20 +1800,15 @@ function eventModBits(e) {
 }
 
 document.addEventListener('keydown', e => {
+  if (holdRenderFor?.type === 'color') releaseRenderHold(); // picker closed without a change
   if (state.macroStudio?.recording) {
     if (e.repeat) return;
     e.preventDefault();
     const usage = KEY_USAGE[e.code];
-    if (!usage) return;
-    const m = state.macroStudio.draft;
-    const now = performance.now();
-    if (m.steps.length > 0) {
-      const gap = state.macroStudio.meta.useStdDelay ? state.macroStudio.meta.stdDelayMs : Math.max(10, Math.round(now - state.macroStudio.lastRecTime));
-      m.steps.push({ kind: 'delay', ms: gap });
-    }
-    m.steps.push({ kind: 'keyDown', modifiers: eventModBits(e), code: usage });
-    state.macroStudio.lastRecTime = now;
-    render();
+    if (!usage || recHeld().keys.has(usage)) return;
+    const mods = eventModBits(e);
+    recHeld().keys.set(usage, mods);
+    recordStep({ kind: 'keyDown', modifiers: mods, code: usage });
     return;
   }
 
@@ -1608,14 +1818,7 @@ document.addEventListener('keydown', e => {
       const m = state.macroStudio.draft;
       if (state.macroStudio.selectedSteps?.length) {
         e.preventDefault();
-        const prev = clone(m.steps);
-        const count = state.macroStudio.selectedSteps.length;
-        const delSet = new Set(state.macroStudio.selectedSteps);
-        m.steps = m.steps.filter((_, i) => !delSet.has(i));
-        state.macroStudio.selectedSteps = [];
-        state.macroStudio.lastSelectedStep = null;
-        SFX.del();
-        showToast(`Deleted ${count} step${count > 1 ? 's' : ''}`, { undoFn: () => { m.steps = prev; render(); } });
+        deleteSteps(state.macroStudio.selectedSteps);
         return;
       }
       if (e.key === 'Delete' && !state.macroStudio.isNew) {
@@ -1677,7 +1880,7 @@ document.addEventListener('keydown', e => {
     if (inInput) { document.activeElement.blur(); return; }
     if (state.macroStudio) {
       if (state.macroStudio.selectedSteps?.length) { state.macroStudio.selectedSteps = []; SFX.click(); render(); return; }
-      state.macroStudio = null; SFX.click(); render(); return;
+      closeMacroStudio(); SFX.click(); render(); return;
     }
     if (state.selectedSlot !== null) { state.selectedSlot = null; SFX.click(); render(); return; }
     if (state.tab === 'buttons' && state.btnTab === 'keys' && (state.keyPickUsage != null || Object.values(state.keyMods).some(Boolean))) {
@@ -1713,22 +1916,17 @@ document.addEventListener('keydown', e => {
     if (!inInput) {
       if (mod && k === 'a') {
         e.preventDefault();
-        state.macroStudio.selectedSteps = m.steps.map((_, i) => i);
+        state.macroStudio.selectedSteps = visibleOnly(m.steps.map((_, i) => i));
         SFX.click();
         render();
         return;
       }
       if (mod && (k === 'c' || k === 'x') && state.macroStudio.selectedSteps?.length) {
         e.preventDefault();
-        const sorted = [...state.macroStudio.selectedSteps].sort((a, b) => a - b);
+        const sorted = stepsToActOn(state.macroStudio.selectedSteps);
         state.copiedSteps = sorted.map(i => clone(m.steps[i]));
         if (k === 'x') {
-          const prev = clone(m.steps);
-          const delSet = new Set(sorted);
-          m.steps = m.steps.filter((_, i) => !delSet.has(i));
-          state.macroStudio.selectedSteps = [];
-          SFX.del();
-          showToast(`Cut ${sorted.length} step${sorted.length > 1 ? 's' : ''}`, { undoFn: () => { m.steps = prev; render(); } });
+          deleteSteps(state.macroStudio.selectedSteps, 'Cut');
         } else {
           SFX.click();
           showToast(`Copied ${sorted.length} step${sorted.length > 1 ? 's' : ''}`);
@@ -1737,10 +1935,10 @@ document.addEventListener('keydown', e => {
       }
       if (mod && k === 'v' && state.copiedSteps?.length) {
         e.preventDefault();
-        const insertAt = state.macroStudio.selectedSteps?.length ? Math.max(...state.macroStudio.selectedSteps) + 1 : m.steps.length;
+        const insertAt = state.macroStudio.selectedSteps?.length ? Math.max(...stepsToActOn(state.macroStudio.selectedSteps)) + 1 : m.steps.length;
         const clones = state.copiedSteps.map(clone);
         m.steps.splice(insertAt, 0, ...clones);
-        state.macroStudio.selectedSteps = clones.map((_, off) => insertAt + off);
+        state.macroStudio.selectedSteps = visibleOnly(clones.map((_, off) => insertAt + off));
         SFX.bind();
         showToast(`Pasted ${clones.length} step${clones.length > 1 ? 's' : ''}`);
         return;
@@ -1759,14 +1957,14 @@ document.addEventListener('keydown', e => {
     e.preventDefault();
     const dir = (e.key === '[' || (e.key === 'Tab' && e.shiftKey)) ? -1 : 1;
     state.tab = TABS[(TABS.indexOf(state.tab) + dir + TABS.length) % TABS.length];
-    state.macroStudio = null;
+    closeMacroStudio();
     SFX.tab();
     render();
     return;
   }
   if (((e.altKey && e.key.toLowerCase() === 'd') || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k')) && state.connected) {
     e.preventDefault();
-    if (state.tab !== 'buttons') { state.tab = 'buttons'; state.macroStudio = null; render(); }
+    if (state.tab !== 'buttons') { state.tab = 'buttons'; closeMacroStudio(); render(); }
     const inp = document.getElementById('btn-search');
     if (inp) { inp.focus(); inp.select(); SFX.click(); }
     return;
@@ -1788,12 +1986,12 @@ document.addEventListener('keydown', e => {
         fn();
         return;
       }
-      performUndo();
+      if (!state.macroStudio) performUndo(); // profile history isn't what's on screen in Macro Studio
       return;
     }
     if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'y' || (e.key.toLowerCase() === 'z' && e.shiftKey))) {
       e.preventDefault();
-      performRedo();
+      if (!state.macroStudio) performRedo();
       return;
     }
     if (e.altKey && e.key >= '1' && e.key <= '5' && state.connected) {
@@ -1802,7 +2000,8 @@ document.addEventListener('keydown', e => {
         e.preventDefault();
         SFX.tab();
         const addr = state.writableSlots[idx];
-        api.setCurrentProfile(addr).then(() => loadProfile(addr)).then(() => { render(); showToast(`Profile ${idx + 1}`); }).catch(err => showToast(err.message, { err: true }));
+        exclusive(() => switchProfile(addr).then(switched => { if (switched) { render(); showToast(`Profile ${idx + 1}`); } }))
+          .catch(err => showToast(err?.message || String(err), { err: true }));
       }
       return;
     }
@@ -1812,9 +2011,10 @@ document.addEventListener('keydown', e => {
     }
     if (state.tab === 'dpi' && state.settings && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
       e.preventDefault();
+      if (state.settings.dpiStages[state.selectedStage] === undefined) return;
       pushHistory();
       const delta = (e.key === 'ArrowRight' ? 1 : -1) * (e.shiftKey ? 200 : 50);
-      state.settings.dpiStages[state.selectedStage] = snapDpi(state.settings.dpiStages[state.selectedStage] + delta);
+      setSelectedDpi(v => v + delta);
       SFX.tick();
       scheduleAutoSave();
       return;
@@ -1851,18 +2051,54 @@ document.addEventListener('keyup', e => {
   if (state.macroStudio?.recording) {
     e.preventDefault();
     const usage = KEY_USAGE[e.code];
-    if (!usage) return;
-    const m = state.macroStudio.draft;
-    const now = performance.now();
-    if (m.steps.length > 0) {
-      const gap = state.macroStudio.meta.useStdDelay ? state.macroStudio.meta.stdDelayMs : Math.max(10, Math.round(now - state.macroStudio.lastRecTime));
-      m.steps.push({ kind: 'delay', ms: gap });
-    }
-    m.steps.push({ kind: 'keyUp', modifiers: eventModBits(e), code: usage });
-    state.macroStudio.lastRecTime = now;
-    render();
+    const held = recHeld().keys;
+    if (!usage || !held.has(usage)) return; // pressed before recording started
+    // The release must carry the press's modifiers (Ctrl may already be up when C is released).
+    const mods = held.get(usage);
+    held.delete(usage);
+    recordStep({ kind: 'keyUp', modifiers: mods, code: usage });
   }
 });
+
+/** Keys (usage -> modifiers) and mouse buttons pressed during this recording and not yet released. */
+function recHeld() {
+  const ms = state.macroStudio;
+  if (!ms.recHeld) ms.recHeld = { keys: new Map(), buttons: new Set() };
+  return ms.recHeld;
+}
+function recordStep(step) {
+  const ms = state.macroStudio;
+  const m = ms.draft;
+  const now = performance.now();
+  if (m.steps.length > 0) {
+    const gap = ms.meta.useStdDelay ? ms.meta.stdDelayMs : Math.max(10, Math.min(65535, Math.round(now - ms.lastRecTime)));
+    m.steps.push({ kind: 'delay', ms: gap });
+  }
+  m.steps.push(step);
+  ms.lastRecTime = now;
+  render();
+}
+/** Releases every key and mouse button currently held during recording, keeping recording state unchanged. */
+function releaseHeldRecording() {
+  const ms = state.macroStudio;
+  if (!ms) return;
+  const held = recHeld();
+  if (!held.keys.size && !held.buttons.size) return;
+  const keys = [...held.keys];
+  const buttons = [...held.buttons];
+  held.keys.clear();
+  held.buttons.clear();
+  for (const [code, modifiers] of keys) recordStep({ kind: 'keyUp', modifiers, code });
+  for (const button of buttons) recordStep({ kind: 'mouseUp', button });
+}
+/** Ends recording, releasing anything still held so the macro stays balanced. */
+function stopRecording() {
+  const ms = state.macroStudio;
+  if (!ms) return;
+  releaseHeldRecording();
+  ms.recHeld = null;
+  ms.recording = false;
+}
 
 function jsButtonToMouseNum(code) {
   if (code === 0) return 1;
@@ -1883,48 +2119,41 @@ document.addEventListener('mousedown', e => {
   if (!state.macroStudio?.recording) return;
   if (!e.target.closest('[data-rec-surface]') || e.target.closest('[data-toggle-rec]')) return;
   e.preventDefault();
-  const m = state.macroStudio.draft;
-  const now = performance.now();
-  if (m.steps.length > 0) {
-    const gap = state.macroStudio.meta.useStdDelay ? state.macroStudio.meta.stdDelayMs : Math.max(10, Math.round(now - state.macroStudio.lastRecTime));
-    m.steps.push({ kind: 'delay', ms: gap });
-  }
-  m.steps.push({ kind: 'mouseDown', button: jsButtonToMouseNum(e.button) });
-  state.macroStudio.lastRecTime = now;
-  render();
+  const button = jsButtonToMouseNum(e.button);
+  if (recHeld().buttons.has(button)) return;
+  recHeld().buttons.add(button);
+  recordStep({ kind: 'mouseDown', button });
 });
-document.addEventListener('mouseup', e => {
+// Listens on window so a release outside the recording area still ends the press.
+window.addEventListener('mouseup', e => {
   if (!state.macroStudio?.recording) return;
-  if (!e.target.closest('[data-rec-surface]') || e.target.closest('[data-toggle-rec]')) return;
+  const button = jsButtonToMouseNum(e.button);
+  if (!recHeld().buttons.has(button)) return;
   e.preventDefault();
-  const m = state.macroStudio.draft;
-  const now = performance.now();
-  if (m.steps.length > 0) {
-    const gap = state.macroStudio.meta.useStdDelay ? state.macroStudio.meta.stdDelayMs : Math.max(10, Math.round(now - state.macroStudio.lastRecTime));
-    m.steps.push({ kind: 'delay', ms: gap });
-  }
-  m.steps.push({ kind: 'mouseUp', button: jsButtonToMouseNum(e.button) });
-  state.macroStudio.lastRecTime = now;
-  render();
+  recHeld().buttons.delete(button);
+  recordStep({ kind: 'mouseUp', button });
 });
 
 document.addEventListener('wheel', e => {
   const dir = e.deltaY < 0 ? 1 : -1;
   if (e.target.closest('[data-wheel-dpi]') && state.settings) {
     e.preventDefault();
+    if (state.settings.dpiStages[state.selectedStage] === undefined) return;
     pushHistory();
     const step = e.shiftKey ? 200 : 50;
-    state.settings.dpiStages[state.selectedStage] = snapDpi(state.settings.dpiStages[state.selectedStage] + dir * step);
+    setSelectedDpi(v => v + dir * step);
     SFX.tick();
     scheduleAutoSave();
   } else if (e.target.matches('[data-lrate]') && !e.target.disabled && state.settings) {
     e.preventDefault();
+    pushHistory();
     const z = state.settings.lighting[state.selectedZone];
     z.periodMs = Math.max(1000, Math.min(20000, (z.periodMs ?? 5000) + dir * 1000));
     SFX.tick();
     scheduleAutoSave();
   } else if (e.target.matches('[data-lbright]') && !e.target.disabled && state.settings) {
     e.preventDefault();
+    pushHistory();
     const z = state.settings.lighting[state.selectedZone];
     z.brightness = Math.max(1, Math.min(100, (z.brightness ?? 100) + dir * 5));
     SFX.tick();
@@ -1998,37 +2227,33 @@ document.addEventListener('dblclick', e => {
 });
 
 document.addEventListener('click', async e => {
-  if (e.target.closest('[data-close-shortcuts]')) { state.showShortcuts = false; SFX.click(); render(); return; }
+  const closeShortcuts = e.target.closest('[data-close-shortcuts]');
+  if (closeShortcuts && (closeShortcuts.matches('button') || !e.target.closest('.shortcut-card'))) {
+    state.showShortcuts = false; SFX.click(); render(); return;
+  }
+  if (e.target.closest('.shortcut-card')) return;
 
   const ctxStepBtn = e.target.closest('[data-ctx-step]');
   if (ctxStepBtn && state.ctxMenu?.type === 'step' && state.macroStudio) {
     const act = ctxStepBtn.dataset.ctxStep;
     state.ctxMenu = null;
     const m = state.macroStudio.draft;
-    const sorted = [...(state.macroStudio.selectedSteps || [])].sort((a, b) => a - b);
-    if (act === 'copy') { state.copiedSteps = sorted.map(i => clone(m.steps[i])); SFX.click(); showToast(`Copied ${sorted.length} step${sorted.length > 1 ? 's' : ''}`); }
+    const picked = state.macroStudio.selectedSteps || [];
+    const sorted = stepsToActOn(picked);
+    if (!sorted.length) { render(); return; }
+    if (act === 'copy') { state.copiedSteps = sorted.map(i => clone(m.steps[i])); SFX.click(); showToast(`Copied ${picked.length} step${picked.length > 1 ? 's' : ''}`); }
     else if (act === 'cut') {
       state.copiedSteps = sorted.map(i => clone(m.steps[i]));
-      const prev = clone(m.steps);
-      const delSet = new Set(sorted);
-      m.steps = m.steps.filter((_, i) => !delSet.has(i));
-      state.macroStudio.selectedSteps = [];
-      SFX.del();
-      showToast(`Cut ${sorted.length} step${sorted.length > 1 ? 's' : ''}`, { undoFn: () => { m.steps = prev; render(); } });
+      deleteSteps(picked, 'Cut');
     } else if (act === 'duplicate') {
       const insertAt = Math.max(...sorted) + 1;
       const clones = sorted.map(i => clone(m.steps[i]));
       m.steps.splice(insertAt, 0, ...clones);
-      state.macroStudio.selectedSteps = clones.map((_, off) => insertAt + off);
+      state.macroStudio.selectedSteps = visibleOnly(clones.map((_, off) => insertAt + off));
       SFX.bind();
       render();
     } else if (act === 'delete') {
-      const prev = clone(m.steps);
-      const delSet = new Set(sorted);
-      m.steps = m.steps.filter((_, i) => !delSet.has(i));
-      state.macroStudio.selectedSteps = [];
-      SFX.del();
-      showToast(`Deleted ${sorted.length} step${sorted.length > 1 ? 's' : ''}`, { undoFn: () => { m.steps = prev; render(); } });
+      deleteSteps(picked);
     }
     return;
   }
@@ -2059,15 +2284,21 @@ document.addEventListener('click', async e => {
     const addr = state.ctxMenu.addr;
     state.ctxMenu = null;
     if (act === 'switch') {
-      try { await api.setCurrentProfile(addr); await loadProfile(addr); SFX.tab(); render(); }
+      try { await exclusive(async () => { if (await switchProfile(addr)) { SFX.tab(); render(); } }); }
       catch (err) { showToast(err?.message || String(err), { err: true }); }
     } else if (act === 'overwrite' && state.settings) {
       try {
-        const dst = await api.readProfile(addr);
-        await api.saveProfile(addr, dst.settings, state.settings);
-        state.backups = await api.listBackups().catch(() => state.backups);
-        SFX.bind();
-        showToast(`Copied to Profile ${addr}`);
+        await exclusive(async () => {
+          if (!(await settleAutoSave())) {
+            showToast("Couldn't save your last change before copying. Try again to continue anyway.", { err: true });
+            return;
+          }
+          const dst = await api.readProfile(addr);
+          await api.saveProfile(addr, dst.settings, state.settings);
+          state.backups = await api.listBackups().catch(() => state.backups);
+          SFX.bind();
+          showToast(`Copied to ${profileName(addr)}`);
+        });
       } catch (err) { showToast(err?.message || String(err), { err: true }); }
     }
     return;
@@ -2102,10 +2333,13 @@ document.addEventListener('click', async e => {
     if (act === 'edit' && m) { SFX.click(); openMacroEditor(m, false); }
     else if (act === 'duplicate' && m) {
       try {
-        const copy = await api.saveMacro({ ...clone(m), id: null, name: `${m.name} Copy`.slice(0, 32) });
-        state.macros = await api.listMacros();
-        SFX.bind();
-        showToast(`Duplicated "${copy.name}"`);
+        await exclusive(async () => {
+          const copy = await api.saveMacro({ ...clone(m), id: null, name: truncateUtf8(`${m.name} Copy`) });
+          if (state.macroMeta[m.id]) setMacroMetaFor(copy.id, state.macroMeta[m.id]);
+          state.macros = await api.listMacros();
+          SFX.bind();
+          showToast(`Duplicated "${copy.name}"`);
+        });
       } catch (err) { showToast(err?.message || String(err), { err: true }); }
     } else if (act === 'delete' && m) {
       deleteMacroById(id);
@@ -2245,6 +2479,7 @@ document.addEventListener('click', async e => {
     if (kind === 'bind' && state.undo.bind) { const { slot, prevBinding } = state.undo.bind; state.undo.bind = null; assignBinding(slot, prevBinding); return; }
     if (kind === 'reset' && state.undo.reset) { const { slot, prevBinding } = state.undo.reset; state.undo.reset = null; assignBinding(slot, prevBinding); return; }
     if (kind === 'dpiRemove' && state.undo.dpiRemove && state.settings) {
+      pushHistory();
       const { idx, dpi, prevDef, prevShift } = state.undo.dpiRemove;
       state.settings.dpiStages.splice(idx, 0, dpi);
       state.selectedStage = idx;
@@ -2255,6 +2490,7 @@ document.addEventListener('click', async e => {
       return;
     }
     if (kind === 'syncZones' && state.undo.syncZones && state.settings) {
+      pushHistory();
       const { targetIdx, prevZone } = state.undo.syncZones;
       state.settings.lighting[targetIdx] = prevZone;
       state.undo.syncZones = null;
@@ -2299,21 +2535,18 @@ document.addEventListener('click', async e => {
     return;
   }
   if (btn.dataset.accent) { state.accent = btn.dataset.accent; localStorage.setItem('ms_accent', state.accent); render(); return; }
-  if (btn.dataset.tab) { state.tab = btn.dataset.tab; state.macroStudio = null; state.listeningKey = false; state.heldMods = []; render(); return; }
+  if (btn.dataset.tab) { state.tab = btn.dataset.tab; closeMacroStudio(); state.listeningKey = false; state.heldMods = []; render(); return; }
   if (btn.dataset.btntab) { state.btnTab = btn.dataset.btntab; state.btnSearch = ''; state.listeningKey = false; state.heldMods = []; render(); return; }
   if (btn.dataset.mod) { state.keyMods[btn.dataset.mod] = !state.keyMods[btn.dataset.mod]; render(); return; }
   if (btn.dataset.profile) {
     const addr = Number(btn.dataset.profile);
     if (addr === state.address) return;
-    try {
-      await api.setCurrentProfile(addr);
-      await loadProfile(addr);
-      render();
-    } catch (err) { showToast(err?.message || String(err), { err: true }); }
+    try { await exclusive(async () => { if (await switchProfile(addr)) render(); }); }
+    catch (err) { showToast(err?.message || String(err), { err: true }); }
     return;
   }
   if ('useOnboard' in btn.dataset) {
-    try { await api.setOnboardMode(true); await loadMouse(); showToast('Switched to onboard memory'); }
+    try { await exclusive(async () => { await api.setOnboardMode(true); await loadMouse(); showToast('Switched to onboard memory'); }); }
     catch (err) { showToast(err?.message || String(err), { err: true }); }
     return;
   }
@@ -2322,12 +2555,18 @@ document.addEventListener('click', async e => {
   if ('doCopyProfile' in btn.dataset) {
     if (state.copyFrom === state.copyTo) return;
     try {
-      const [src, dst] = await Promise.all([api.readProfile(state.copyFrom), api.readProfile(state.copyTo)]);
-      await api.saveProfile(state.copyTo, dst.settings, src.settings);
-      if (state.address === state.copyTo) await loadProfile(state.address);
-      state.backups = await api.listBackups().catch(() => state.backups);
-      SFX.bind();
-      showToast(`Copied Profile ${state.copyFrom} → Profile ${state.copyTo}`);
+      await exclusive(async () => {
+        if (!(await settleAutoSave())) {
+          showToast("Couldn't save your last change before copying. Try again to continue anyway.", { err: true });
+          return;
+        }
+        const [src, dst] = await Promise.all([api.readProfile(state.copyFrom), api.readProfile(state.copyTo)]);
+        await api.saveProfile(state.copyTo, dst.settings, src.settings);
+        if (state.address === state.copyTo) await loadProfile(state.address);
+        state.backups = await api.listBackups().catch(() => state.backups);
+        SFX.bind();
+        showToast(`Copied ${profileName(state.copyFrom)} → ${profileName(state.copyTo)}`);
+      });
     } catch (err) { showToast(err?.message || String(err), { err: true }); }
     return;
   }
@@ -2373,17 +2612,15 @@ document.addEventListener('click', async e => {
   }
   if (btn.dataset.confirmDeleteMacro) { deleteMacroById(Number(btn.dataset.confirmDeleteMacro)); return; }
   if ('cancelMacro' in btn.dataset && state.macroStudio) {
-    const msCopy = clone(state.macroStudio);
-    const changed = msCopy.isNew || JSON.stringify({ draft: msCopy.draft, meta: msCopy.meta }) !== msCopy.fullSnapshot;
-    state.macroStudio = null;
-    if (changed) showToast('Discarded macro edits', { undoFn: () => { state.macroStudio = msCopy; render(); } });
-    else render();
+    closeMacroStudio();
+    render();
     return;
   }
   if ('saveMacro' in btn.dataset) { saveCurrentMacro(); return; }
   if ('toggleRec' in btn.dataset && state.macroStudio) {
     if (document.activeElement) document.activeElement.blur();
-    state.macroStudio.recording = !state.macroStudio.recording;
+    if (state.macroStudio.recording) stopRecording();
+    else { state.macroStudio.recording = true; state.macroStudio.recHeld = null; }
     state.macroStudio.addMenuOpen = false;
     state.macroStudio.lastRecTime = performance.now();
     render();
@@ -2395,12 +2632,15 @@ document.addEventListener('click', async e => {
     if (btn.dataset.addStep === 'text') {
       const txt = prompt('Enter text to type:', 'gg');
       if (txt) {
+        const skipped = new Set();
         for (const ch of txt) {
-          const code = ch === ' ' ? KEY_USAGE.Space : KEY_USAGE[`Key${ch.toUpperCase()}`] || KEY_USAGE[`Digit${ch}`];
-          if (!code) continue;
+          const [code, shift] = charToKey(ch);
+          if (!code) { skipped.add(ch); continue; }
+          const modifiers = shift ? MOD.shift : 0;
           if (m.steps.length) m.steps.push({ kind: 'delay', ms: d });
-          m.steps.push({ kind: 'keyDown', modifiers: 0, code }, { kind: 'delay', ms: 25 }, { kind: 'keyUp', modifiers: 0, code });
+          m.steps.push({ kind: 'keyDown', modifiers, code }, { kind: 'delay', ms: 25 }, { kind: 'keyUp', modifiers, code });
         }
+        if (skipped.size) showToast(`Can't type ${[...skipped].join(' ')} on the mouse, so left out`, { err: true });
       }
     } else if (btn.dataset.addStep === 'delay') {
       state.macroStudio.meta.useStdDelay = false;
@@ -2411,19 +2651,11 @@ document.addEventListener('click', async e => {
     return;
   }
   if (btn.dataset.delStep !== undefined && state.macroStudio) {
-    state.macroStudio.draft.steps.splice(Number(btn.dataset.delStep), 1);
-    render();
+    deleteSteps([Number(btn.dataset.delStep)]);
     return;
   }
   if ('delSelectedSteps' in btn.dataset && state.macroStudio) {
-    const m = state.macroStudio.draft;
-    const prev = clone(m.steps);
-    const count = state.macroStudio.selectedSteps.length;
-    const delSet = new Set(state.macroStudio.selectedSteps);
-    m.steps = m.steps.filter((_, i) => !delSet.has(i));
-    state.macroStudio.selectedSteps = [];
-    state.macroStudio.lastSelectedStep = null;
-    showToast(`Deleted ${count} step${count > 1 ? 's' : ''}`, { undoFn: () => { m.steps = prev; render(); } });
+    deleteSteps(state.macroStudio.selectedSteps);
     return;
   }
   if ('clearStepSel' in btn.dataset && state.macroStudio) { state.macroStudio.selectedSteps = []; state.macroStudio.lastSelectedStep = null; render(); return; }
@@ -2431,11 +2663,13 @@ document.addEventListener('click', async e => {
   // DPI actions
   if (btn.dataset.stage !== undefined) { state.selectedStage = Number(btn.dataset.stage); render(); return; }
   if (btn.dataset.nudge && state.settings) {
+    if (state.settings.dpiStages[state.selectedStage] === undefined) return;
     pushHistory();
-    state.settings.dpiStages[state.selectedStage] = snapDpi(state.settings.dpiStages[state.selectedStage] + Number(btn.dataset.nudge));
+    setSelectedDpi(v => v + Number(btn.dataset.nudge));
     state.undo.dpiRemove = null;
     scheduleAutoSave(); return;
   }
+  if (('setDef' in btn.dataset || 'setShift' in btn.dataset) && state.settings && !state.settings.dpiStages.length) return;
   if ('setDef' in btn.dataset && state.settings) { pushHistory(); state.settings.defaultStage = state.selectedStage; scheduleAutoSave(); return; }
   if ('setShift' in btn.dataset && state.settings) { pushHistory(); state.settings.shiftStage = state.selectedStage; scheduleAutoSave(); return; }
   if ('addStage' in btn.dataset && state.settings && state.settings.dpiStages.length < 5) {
@@ -2491,75 +2725,112 @@ document.addEventListener('click', async e => {
     scheduleAutoSave('Lighting zones synced'); return;
   }
   if ('toggleRaw' in btn.dataset) { state.showRaw = !state.showRaw; render(); return; }
-  if ('refresh' in btn.dataset) { loadMouse(); return; }
+  if ('refresh' in btn.dataset) { exclusive(loadMouse); return; }
   if (btn.dataset.restoreBackup) {
+    const file = btn.dataset.restoreBackup;
     try {
-      await api.restoreBackup(btn.dataset.restoreBackup);
-      await loadProfile(state.address);
-      state.backups = await api.listBackups().catch(() => state.backups);
-      SFX.bind();
-      showToast('Backup restored');
+      await exclusive(async () => {
+        const targetAddr = state.backups.find(b => b.file === file)?.address;
+        if (targetAddr === state.address) {
+          await cancelAutoSave();
+        } else if (!(await settleAutoSave())) {
+          showToast("Couldn't save your last change before restoring. Try again to continue anyway.", { err: true });
+          return;
+        }
+        await api.restoreBackup(file);
+        await loadProfile(state.address);
+        state.backups = await api.listBackups().catch(() => state.backups);
+        SFX.bind();
+        showToast('Backup restored');
+      });
     } catch (err) { showToast(err?.message || String(err), { err: true }); }
     return;
   }
   if (btn.dataset.restoreMacroBackup) {
+    const file = btn.dataset.restoreMacroBackup;
     try {
-      await api.restoreMacroBackup(btn.dataset.restoreMacroBackup);
-      state.macros = await api.listMacros();
-      state.macroBackups = await api.listMacroBackups().catch(() => state.macroBackups);
-      SFX.bind();
-      showToast('Macro backup restored');
+      await exclusive(async () => {
+        await api.restoreMacroBackup(file);
+        state.macros = await api.listMacros();
+        state.macroBackups = await api.listMacroBackups().catch(() => state.macroBackups);
+        SFX.bind();
+        showToast('Macro backup restored');
+      });
     } catch (err) { showToast(err?.message || String(err), { err: true }); }
   }
 });
 
+// Sliders and colour pickers update in place while dragging (a full render would replace the
+// control and end the drag or close the picker); the save and full render happen on 'change'.
+function refreshLightingPreview() {
+  const old = document.querySelector('[data-light-preview]');
+  if (!old || !state.settings) return;
+  const tpl = document.createElement('template');
+  tpl.innerHTML = lightingMouseSvg().trim();
+  const next = tpl.content.firstElementChild;
+  applyInlineStyles(next);
+  old.replaceWith(next);
+}
+function setReadout(input, text) {
+  const out = input.previousElementSibling?.lastElementChild;
+  if (out) out.textContent = text;
+}
+function setCustomAccent(hex) {
+  state.accent = 'custom';
+  state.customAccentHex = hex.toUpperCase();
+  try {
+    localStorage.setItem('ms_accent', 'custom');
+    localStorage.setItem('ms_accent_hex', state.customAccentHex);
+  } catch {}
+  applyAccent();
+}
+
 document.addEventListener('input', e => {
   if (e.target.matches('[data-lrate]') && state.settings) {
+    if (!historyPushedForInput) { pushHistory(); historyPushedForInput = true; }
     SFX.tick();
     state.settings.lighting[state.selectedZone].periodMs = Number(e.target.value);
     state.undo.syncZones = null;
-    scheduleAutoSave();
+    setReadout(e.target, `${e.target.value} ms`);
+    refreshLightingPreview();
   } else if (e.target.matches('[data-lbright]') && state.settings) {
+    if (!historyPushedForInput) { pushHistory(); historyPushedForInput = true; }
     SFX.tick();
     state.settings.lighting[state.selectedZone].brightness = Number(e.target.value);
     state.undo.syncZones = null;
-    scheduleAutoSave();
+    setReadout(e.target, `${e.target.value}%`);
+    refreshLightingPreview();
   } else if (e.target.matches('[data-lcolor-custom]') && state.settings) {
+    if (!historyPushedForInput) { pushHistory(); historyPushedForInput = true; }
     const z = state.settings.lighting[state.selectedZone];
     const rgb = hexToRgb(e.target.value);
     if (z.kind === 'off' || z.kind === 'cycle') state.settings.lighting[state.selectedZone] = { kind: 'fixed', color: rgb };
     else z.color = rgb;
     state.undo.syncZones = null;
-    scheduleAutoSave();
+    const out = e.target.closest('label')?.parentElement?.previousElementSibling?.querySelector('.mono');
+    if (out) out.textContent = e.target.value.toUpperCase();
+    refreshLightingPreview();
   } else if (e.target.matches('[data-accent-custom]')) {
-    state.accent = 'custom';
-    state.customAccentHex = e.target.value.toUpperCase();
-    localStorage.setItem('ms_accent', 'custom');
-    localStorage.setItem('ms_accent_hex', state.customAccentHex);
-    render();
+    setCustomAccent(e.target.value);
+    const txt = document.querySelector('[data-accent-hex]');
+    if (txt) txt.value = state.customAccentHex;
   } else if (e.target.matches('[data-accent-hex]')) {
     const raw = e.target.value.trim();
     const hex = raw.startsWith('#') ? raw : '#' + raw;
-    if (/^#[0-9a-fA-F]{6}$/.test(hex)) {
-      state.accent = 'custom';
-      state.customAccentHex = hex.toUpperCase();
-      localStorage.setItem('ms_accent', 'custom');
-      localStorage.setItem('ms_accent_hex', state.customAccentHex);
-      render();
-      const inp = document.querySelector('[data-accent-hex]');
-      if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
-    }
+    if (/^#[0-9a-fA-F]{6}$/.test(hex)) setCustomAccent(hex);
   } else if (e.target.id === 'btn-search') {
+    const caret = [e.target.selectionStart, e.target.selectionEnd];
     state.btnSearch = e.target.value;
     render();
     const inp = document.getElementById('btn-search');
-    if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+    if (inp) { inp.focus(); inp.setSelectionRange(caret[0], caret[1]); }
   } else if (e.target.id === 'macro-name' && state.macroStudio) {
     state.macroStudio.draft.name = e.target.value;
   } else if (e.target.matches('[data-step-ms]') && state.macroStudio) {
-    state.macroStudio.draft.steps[Number(e.target.dataset.stepMs)].ms = Math.max(1, Number(e.target.value) || 50);
+    const st = state.macroStudio.draft.steps[Number(e.target.dataset.stepMs)];
+    if (st) st.ms = Math.max(1, Math.min(65535, Math.round(Number(e.target.value)) || 50));
   } else if (e.target.matches('[data-macro-std-ms]') && state.macroStudio) {
-    state.macroStudio.meta.stdDelayMs = Math.max(1, Number(e.target.value) || 50);
+    state.macroStudio.meta.stdDelayMs = Math.max(1, Math.min(5000, Math.round(Number(e.target.value)) || 50));
   }
 });
 
@@ -2574,18 +2845,27 @@ document.addEventListener('focusout', e => {
   }
 });
 document.addEventListener('change', e => {
+  historyPushedForInput = false;
+  if (e.target === holdRenderFor) releaseRenderHold();
+  if (e.target.matches('[data-lrate], [data-lbright], [data-lcolor-custom]') && state.settings) {
+    scheduleAutoSave();
+    return;
+  }
+  if (e.target.matches('[data-accent-custom], [data-accent-hex]')) {
+    render();
+    return;
+  }
+  if (e.target.matches('[data-step-ms], [data-macro-std-ms]') && state.macroStudio) {
+    render(); // shows the clamped value
+    return;
+  }
   if (e.target.matches('[data-dpi-input]') && state.settings) {
     const snapped = snapDpi(e.target.value);
+    if (state.settings.dpiStages[state.selectedStage] === undefined) return;
     pushHistory();
-    state.settings.dpiStages[state.selectedStage] = snapped;
+    setSelectedDpi(() => snapped);
     SFX.bind();
     scheduleAutoSave(`${snapped} DPI`);
-  } else if (e.target.matches('[data-copy-from]')) {
-    state.copyFrom = Number(e.target.value);
-    render();
-  } else if (e.target.matches('[data-copy-to]')) {
-    state.copyTo = Number(e.target.value);
-    render();
   }
 });
 

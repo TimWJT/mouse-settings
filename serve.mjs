@@ -8,6 +8,8 @@ import { dirname, join, normalize, sep } from 'node:path';
 const dist = join(dirname(fileURLToPath(import.meta.url)), 'dist');
 const PORT = Number(process.env.PORT || 4178);
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css' };
+// Same Content-Security-Policy as the desktop app, so the preview breaks where the app would.
+const CSP = JSON.parse(await readFile(join(dist, '..', 'src-tauri', 'tauri.conf.json'), 'utf8')).app.security.csp;
 
 createServer(async (req, res) => {
   let path;
@@ -22,7 +24,7 @@ createServer(async (req, res) => {
   try {
     const body = await readFile(file);
     const type = TYPES[file.slice(file.lastIndexOf('.'))] || 'application/octet-stream';
-    res.writeHead(200, { 'content-type': `${type}; charset=utf-8`, 'cache-control': 'no-store' }).end(body);
+    res.writeHead(200, { 'content-type': `${type}; charset=utf-8`, 'cache-control': 'no-store', 'content-security-policy': CSP }).end(body);
   } catch {
     res.writeHead(404).end('not found');
   }

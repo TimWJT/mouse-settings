@@ -116,9 +116,10 @@ async fn save_macro(app: State<'_, App>, macro_def: Macro) -> Result<Macro, Stri
         .await?)
 }
 
-/// Erases the macro `id`. Refused while a button still runs it.
+/// Erases the macro `id` and returns the backup file of what was erased (for Undo).
+/// Refused while a button still runs it.
 #[tauri::command]
-async fn delete_macro(app: State<'_, App>, id: u16) -> Result<(), String> {
+async fn delete_macro(app: State<'_, App>, id: u16) -> Result<Option<String>, String> {
     let dir = app.backups.clone();
     Ok(app
         .worker

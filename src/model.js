@@ -113,7 +113,7 @@ export function bindingLabel(b, macros = []) {
     case 'special': return SPECIALS[b.action] ?? `Unknown function (${hex(b.action)})`;
     case 'macro': {
       const m = findMacro(b, macros);
-      return m ? `Macro: ${m.name}` : `Macro (${b.sector}:${b.offset})`;
+      return m ? `Macro: ${m.name}` : `G Hub macro (${b.sector}:${b.offset}), can't edit here`;
     }
     case 'disabled': return 'Does nothing';
     case 'raw': return `Unknown (${b.bytes.map(hex).join(' ')})`;

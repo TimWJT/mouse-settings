@@ -438,18 +438,19 @@ impl<T: Transport> Mouse<T> {
     }
 
     /// Erases the macro in sector `id`. Refused while any profile's button still runs it.
+    /// Returns the backup file of the erased bytes (None when the sector was already empty).
     pub fn delete_macro(
         &mut self,
         id: u16,
         backup: impl FnOnce(u16, &[u8]) -> Result<String, Error>,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<String>, Error> {
         if !self.macro_sectors()?.contains(&id) {
             return Err(Error::Refused(format!("sector {id} isn't a macro sector")));
         }
         let before = self.read_macro_bytes(id)?.ok_or_else(|| Error::Refused(format!("sector {id} can't be read")))?;
         match macros::classify(id, &before) {
             SectorKind::Ours(_) => {}
-            SectorKind::Empty => return Ok(()),
+            SectorKind::Empty => return Ok(None),
             SectorKind::Foreign => return Err(Error::Refused(format!("sector {id} holds data this app didn't write"))),
         }
         if let Some(&(profile, button, gshift)) = self.macro_users(id)?.first() {
@@ -469,13 +470,13 @@ impl<T: Transport> Mouse<T> {
         before: &[u8],
         new: &[u8; macros::SECTOR_LEN],
         backup: impl FnOnce(u16, &[u8]) -> Result<String, Error>,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<String>, Error> {
         let empty = new.iter().all(|&b| b == 0xFF);
         if !empty && macros::decode_sector(sector, new).is_none() {
             return Err(Error::Refused("the new macro's checksum is wrong".into()));
         }
         if before == new {
-            return Ok(());
+            return Ok(None);
         }
         let backup_file = backup(sector, before)?;
         let after_write =
@@ -485,7 +486,7 @@ impl<T: Transport> Mouse<T> {
         if after != new {
             return Err(after_write(Error::Invalid("The mouse saved something different from what was sent.".into())));
         }
-        Ok(())
+        Ok(Some(backup_file))
     }
 
     /// Puts a macro backup (`bytes`, a whole sector: empty or one of this app's macros) back

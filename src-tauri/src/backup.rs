@@ -87,7 +87,7 @@ pub fn list(dir: &Path) -> Vec<BackupEntry> {
             Some(BackupEntry { file, address, saved_at })
         })
         .collect();
-    out.sort_by(|a, b| b.saved_at.cmp(&a.saved_at));
+    out.sort_by_key(|e| std::cmp::Reverse(e.saved_at));
     out
 }
 
@@ -124,7 +124,7 @@ pub fn list_macros(dir: &Path) -> Vec<MacroBackupEntry> {
             Some(MacroBackupEntry { file, sector, saved_at, name })
         })
         .collect();
-    out.sort_by(|a, b| b.saved_at.cmp(&a.saved_at));
+    out.sort_by_key(|e| std::cmp::Reverse(e.saved_at));
     out
 }
 

@@ -1004,7 +1004,6 @@ input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
 .gp-rec { background: #740d28; color: #fff; }
 .gp-rec.recording { background: #e11d48; box-shadow: 0 0 0 4px rgba(225,29,72,0.28); }
 .gp-text { background: #6b5208; color: #fff; }
-.gp-sys { background: #36383e; color: #fff; }
 .gp-delay { background: #4d5670; color: #f8fafc; }
 .ghub-macro-foot {
   display: flex;

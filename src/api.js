@@ -49,6 +49,7 @@ function backupMacro(sector, old) {
   let stamp = Math.floor(Date.now() / 1000);
   while (macroBackups.some(x => x.file === `macro-${sector}-${stamp}.bin`)) stamp += 1;
   macroBackups.unshift({ file: `macro-${sector}-${stamp}.bin`, sector, savedAt: stamp, name: old?.name ?? null, data: old ? clone(old) : null });
+  return `macro-${sector}-${stamp}.bin`;
 }
 const wait = ms => new Promise(r => setTimeout(r, ms));
 
@@ -125,7 +126,7 @@ const preview = {
   async deleteMacro(id) {
     await wait(120);
     const old = macros.find(x => x.id === id);
-    if (!old) return;
+    if (!old) return null;
     for (const [addr, p] of Object.entries(store)) {
       for (const list of ['buttons', 'gshiftButtons']) {
         const i = p[list].findIndex(b => b.kind === 'macro' && b.sector === id);
@@ -134,8 +135,9 @@ const preview = {
         }
       }
     }
-    backupMacro(id, old);
+    const file = backupMacro(id, old);
     macros = macros.filter(x => x.id !== id);
+    return file;
   },
   async listMacroBackups() {
     return macroBackups.map(({ data, ...rest }) => rest);

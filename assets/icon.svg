@@ -1,22 +1,47 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#0b0f17"/>
-      <stop offset="100%" stop-color="#111827"/>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1c1f27"/>
+      <stop offset="100%" stop-color="#12141a"/>
     </linearGradient>
-    <linearGradient id="cyan" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#00d2ff"/>
-      <stop offset="100%" stop-color="#0095ff"/>
+    <linearGradient id="blue" gradientUnits="userSpaceOnUse" x1="-24" y1="-34" x2="24" y2="34">
+      <stop offset="0%" stop-color="#60a5fa"/>
+      <stop offset="100%" stop-color="#3b82f6"/>
     </linearGradient>
+    <!-- Cut out scroll wheel, top divider, and bottom-right circular clearance for the gear -->
+    <mask id="mouse-cutout">
+      <rect width="256" height="256" fill="#ffffff"/>
+      <!-- Top divider line & scroll wheel pill -->
+      <rect x="116" y="42" width="6" height="32" fill="#000000"/>
+      <rect x="110" y="68" width="18" height="36" rx="9" fill="#000000"/>
+      <!-- Circular clearance ring for bottom-right gear badge -->
+      <circle cx="168" cy="174" r="46" fill="#000000"/>
+    </mask>
+    <!-- Cut out the gear center hole cleanly -->
+    <mask id="gear-hole">
+      <rect x="-48" y="-48" width="96" height="96" fill="#ffffff"/>
+      <circle cx="0" cy="0" r="12" fill="#000000"/>
+    </mask>
   </defs>
-  <rect width="256" height="256" rx="54" fill="url(#bg)" stroke="#1e293b" stroke-width="6"/>
-  <!-- G502 angular silhouette -->
-  <path d="M96 38 L148 38 L174 82 L178 164 C178 198 154 220 124 220 C94 220 74 198 72 166 L60 144 L60 112 L76 96 Z" fill="#151c28" stroke="url(#cyan)" stroke-width="7" stroke-linejoin="round"/>
-  <!-- Scroll wheel & split triggers -->
-  <rect x="116" y="54" width="14" height="34" rx="7" fill="url(#cyan)"/>
-  <line x1="123" y1="90" x2="123" y2="118" stroke="#334155" stroke-width="5" stroke-linecap="round"/>
-  <!-- G502 3 DPI slash chevrons -->
-  <path d="M84 126 L102 118 M84 138 L104 130 M84 150 L106 142" stroke="url(#cyan)" stroke-width="5.5" stroke-linecap="round"/>
-  <!-- Angular G emblem -->
-  <path d="M138 156 H120 V184 H140 V170 H130" fill="none" stroke="url(#cyan)" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Squircle background -->
+  <rect x="4" y="4" width="248" height="248" rx="56" fill="url(#bg)" stroke="#2a2f3a" stroke-width="4"/>
+
+  <!-- Minimalistic solid white mouse silhouette -->
+  <rect x="66" y="44" width="106" height="164" rx="53" fill="#f3f5f9" mask="url(#mouse-cutout)"/>
+
+  <!-- Electric blue 8-tooth gear badge at bottom-right -->
+  <g transform="translate(168, 174)" mask="url(#gear-hole)">
+    <circle r="24" fill="url(#blue)"/>
+    <g fill="url(#blue)">
+      <rect x="-6.5" y="-34" width="13" height="14" rx="2.5" transform="rotate(0)"/>
+      <rect x="-6.5" y="-34" width="13" height="14" rx="2.5" transform="rotate(45)"/>
+      <rect x="-6.5" y="-34" width="13" height="14" rx="2.5" transform="rotate(90)"/>
+      <rect x="-6.5" y="-34" width="13" height="14" rx="2.5" transform="rotate(135)"/>
+      <rect x="-6.5" y="-34" width="13" height="14" rx="2.5" transform="rotate(180)"/>
+      <rect x="-6.5" y="-34" width="13" height="14" rx="2.5" transform="rotate(225)"/>
+      <rect x="-6.5" y="-34" width="13" height="14" rx="2.5" transform="rotate(270)"/>
+      <rect x="-6.5" y="-34" width="13" height="14" rx="2.5" transform="rotate(315)"/>
+    </g>
+  </g>
 </svg>
