@@ -31,6 +31,12 @@ export function listen(event, handler) {
   };
 }
 
+export const win = {
+  minimize: () => tauri ? invoke('plugin:window|minimize', { label: 'main' }).catch(() => {}) : Promise.resolve(),
+  toggleMaximize: () => tauri ? invoke('plugin:window|toggle_maximize', { label: 'main' }).catch(() => {}) : Promise.resolve(),
+  close: () => tauri ? invoke('plugin:window|close', { label: 'main' }).catch(() => {}) : Promise.resolve(),
+};
+
 // ---- Preview: an in-memory mouse seeded with a real G502 HERO profile ----
 
 const store = { 1: clone(sample), 2: clone(sample), 257: clone(sample) };

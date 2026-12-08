@@ -1,4 +1,4 @@
-import { api, isPreview } from './api.js';
+import { api, isPreview, listen, win } from './api.js';
 import {
   MOD, KEY_USAGE, USAGE_NAME, RATES, DPI, MACRO_OFFSET,
   bindingLabel, macroBinding, macroProblems, partnerStep,
@@ -102,9 +102,10 @@ const KEY_GROUPS = [
 ];
 
 const MACRO_TYPES = [
-  { id: 'once',   label: 'No Repeat',     icon: '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg>' },
-  { id: 'hold',   label: 'While Holding', icon: '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7"/><path d="M21 3v6h-6"/></svg>' },
-  { id: 'toggle', label: 'Toggle',        icon: '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="7" width="18" height="10" rx="5"/><circle cx="16" cy="12" r="3" fill="currentColor"/></svg>' },
+  { id: 'once',     label: 'No Repeat',               icon: '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg>' },
+  { id: 'hold',     label: 'While Holding',           icon: '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7"/><path d="M21 3v6h-6"/></svg>' },
+  { id: 'toggle',   label: 'Toggle',                  icon: '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="7" width="18" height="10" rx="5"/><circle cx="16" cy="12" r="3" fill="currentColor"/></svg>' },
+  { id: 'sequence', label: 'Sequence (Coming later)', disabled: true, icon: '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h6M14 7h6M4 12h16M4 17h10"/><circle cx="18" cy="17" r="2"/></svg>' },
 ];
 
 const ICONS = {
@@ -170,6 +171,8 @@ const state = {
   _delArmTimer: null,
   copyFrom: 1,
   copyTo: 2,
+  software: { enabled: false, armed: false, lastError: null, supported: false },
+  autostart: false,
 };
 
 /* ---- Web Audio API Soft Tactile Sound Effects ---- */
@@ -429,6 +432,12 @@ async function loadMouse() {
   state.errorText = '';
   render();
   try {
+    const [swStatus, autostart] = await Promise.all([
+      api.softwareStatus().catch(() => state.software),
+      api.autostartStatus().catch(() => false),
+    ]);
+    state.software = swStatus;
+    state.autostart = Boolean(autostart);
     const info = await api.mouseInfo();
     state.info = info;
     state.connected = true;
@@ -683,13 +692,13 @@ function studioMouseSvg() {
   const s = state;
   const coords = [
     [75, 76], [135, 76], [105, 64],
-    [49, 174], [50, 142],
-    [57, 70], [55, 100], [37, 180], [105, 144],
+    [49, 187], [50, 155],
+    [57, 70], [55, 100], [38, 145], [105, 144],
     [118, 64], [92, 64],
   ];
   return `
   <svg viewBox="0 0 210 315" data-style="width:215px; height:auto; margin:0 auto; display:block; position:relative; z-index:5;" fill="none">
-    <path d="M105 18 C73 18 54 36 50 68 L44 132 C38 142 29 156 29 173 C29 194 40 205 46 218 L50 245 C56 284 77 302 106 302 C138 302 158 282 164 242 L166 160 C166 108 164 72 158 46 C152 26 132 18 105 18 Z"
+    <path d="M105 18 C73 18 54 36 50 68 L45 122 C37 132 27 148 27 170 C27 194 37 210 46 224 L50 248 C56 285 77 302 106 302 C138 302 158 282 164 242 L166 160 C166 108 164 72 158 46 C152 26 132 18 105 18 Z"
           fill="#1b1d23" stroke="rgba(255,255,255,0.18)" stroke-width="1.6"/>
     <path d="M102 21 C78 21 62 36 56 64 L53 122 L99 122 L99 21 Z" fill="#23262e" stroke="rgba(255,255,255,0.14)" stroke-width="1.2"/>
     <path d="M108 21 C132 21 150 36 155 64 L158 122 L111 122 L111 21 Z" fill="#23262e" stroke="rgba(255,255,255,0.14)" stroke-width="1.2"/>
@@ -697,9 +706,12 @@ function studioMouseSvg() {
     <rect x="100" y="136" width="10" height="16" rx="2.5" fill="#2b2f39" stroke="rgba(255,255,255,0.16)" stroke-width="1.1"/>
     <path d="M53 56 L64 59 L62 82 L51 79 Z" fill="#2b2f39" stroke="rgba(255,255,255,0.16)" stroke-width="1.1"/>
     <path d="M51 87 L62 90 L60 113 L49 110 Z" fill="#2b2f39" stroke="rgba(255,255,255,0.16)" stroke-width="1.1"/>
-    <path d="M45 128 L55 131 L54 155 L44 152 Z" fill="#2b2f39" stroke="rgba(255,255,255,0.16)" stroke-width="1.1"/>
-    <path d="M44 159 L54 162 L54 186 L44 183 Z" fill="#2b2f39" stroke="rgba(255,255,255,0.16)" stroke-width="1.1"/>
-    <path d="M33 166 L42 169 L42 194 L33 191 Z" fill="#2b2f39" stroke="rgba(255,255,255,0.16)" stroke-width="1.1"/>
+    <path d="M33 136 L44 127 L44 153 L32 162 Z" fill="#2b2f39" stroke="rgba(255,255,255,0.16)" stroke-width="1.1"/>
+    <path d="M46 140 L55 143 L54 169 L45 166 Z" fill="#2b2f39" stroke="rgba(255,255,255,0.16)" stroke-width="1.1"/>
+    <path d="M45 173 L54 176 L54 201 L45 198 Z" fill="#2b2f39" stroke="rgba(255,255,255,0.16)" stroke-width="1.1"/>
+    <path d="M60 144 L69 140 L70 143 L61 147 Z" fill="rgba(255,255,255,0.12)"/>
+    <path d="M59 152 L68 148 L69 151 L60 155 Z" fill="rgba(255,255,255,0.12)"/>
+    <path d="M58 160 L67 156 L68 159 L59 163 Z" fill="rgba(255,255,255,0.12)"/>
     <circle cx="106" cy="242" r="15" fill="rgba(255,255,255,0.06)"/>
     ${coords.map(([x, y], i) => {
       const isSel = s.selectedSlot === i;
@@ -801,10 +813,10 @@ function renderMacroStudio() {
           </div>
           <div class="macro-type-grid">
             ${MACRO_TYPES.map((t, idx) => `
-              <button class="macro-type-tile" data-pick-macro-type="${t.id}" title="${t.label} (Press ${idx + 1})">
-                <span class="tile-kbd mono">${idx + 1}</span>
+              <button class="macro-type-tile" ${t.disabled ? 'disabled data-style="opacity:0.42; cursor:not-allowed;"' : `data-pick-macro-type="${t.id}"`} title="${esc(t.disabled ? t.label : `${t.label} (Press ${idx + 1})`)}">
+                ${t.disabled ? '' : `<span class="tile-kbd mono">${idx + 1}</span>`}
                 <span>${t.icon}</span>
-                <span class="macro-type-label">${t.label}</span>
+                <span class="macro-type-label">${esc(t.label)}</span>
               </button>`).join('')}
           </div>
         </div>
@@ -870,7 +882,7 @@ function renderMacroStudio() {
             <span class="ghub-types-label">Types</span>
             <div class="type-seg">
               ${MACRO_TYPES.map(t => `
-                <button class="type-icon-btn ${m.mode === t.id ? 'active' : ''}" data-macro-mode="${t.id}" title="${t.label}">
+                <button class="type-icon-btn ${m.mode === t.id ? 'active' : ''}" ${t.disabled ? 'disabled data-style="opacity:0.38; cursor:not-allowed;"' : `data-macro-mode="${t.id}"`} title="${esc(t.label)}">
                   ${t.icon.replace(/width="26" height="26"/g, 'width="20" height="20"')}
                 </button>`).join('')}
             </div>
@@ -966,7 +978,7 @@ function renderButtonsMain() {
   const s = state;
   if (s.macroStudio) return renderMacroStudio();
 
-  const leftSlots = [0, 5, 6, 4, 3, 7];
+  const leftSlots = [0, 5, 6, 7, 4, 3];
   const rightSlots = [1, 2, 10, 9, 8];
   const dragging = Boolean(s.dragPayload);
   const hasSel = s.selectedSlot !== null;
@@ -984,7 +996,7 @@ function renderButtonsMain() {
     const isOver = s.dropSlot === idx;
     const isDis = b.kind === 'disabled';
     return `
-      <div class="slot-card ${isSel ? 'selected' : ''} ${isDis ? 'is-disabled' : ''} ${isHov ? 'hovered' : ''} ${dragging ? 'drag-ready' : ''} ${isOver ? 'drop-over' : ''} ${idx === 4 ? 'side-start' : ''}"
+      <div class="slot-card ${isSel ? 'selected' : ''} ${isDis ? 'is-disabled' : ''} ${isHov ? 'hovered' : ''} ${dragging ? 'drag-ready' : ''} ${isOver ? 'drop-over' : ''} ${idx === 7 ? 'side-start' : ''}"
            draggable="true" data-drag-slot="${idx}" data-slot="${idx}" data-drop-slot="${idx}" data-hover-slot="${idx}">
         <div class="slot-card-top">
           <span class="slot-name">${esc(meta.slot)}</span>
@@ -1204,9 +1216,45 @@ function renderSettingsMain() {
   ].sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0)).slice(0, 8);
   const latestForActive = s.backups.find(b => b.address === s.address);
 
+  const sw = s.software || { enabled: false, armed: false, lastError: null, supported: false };
+  const swStatusText = sw.lastError
+    ? sw.lastError
+    : sw.enabled && sw.armed
+      ? 'Controlling the mouse'
+      : sw.enabled
+        ? 'Waiting for the mouse…'
+        : '';
+
   return `
     <div data-style="display:flex; flex-direction:column; gap:14px; height:100%; overflow-y:auto; padding-right:4px;">
       <div class="page-head"><h2 class="page-title">Settings</h2></div>
+
+      ${sw.supported ? `
+        <div class="surf" data-style="border-radius:16px; padding:16px 20px; display:flex; flex-direction:column; gap:14px;">
+          <div data-style="display:flex; align-items:center; justify-content:space-between; gap:12px;">
+            <div>
+              <div data-style="font-size:var(--fs-section); font-weight:600;">Software mode (the app controls the mouse while it runs)</div>
+              ${swStatusText ? `<div data-style="font-size:var(--fs-label); color:${sw.lastError ? '#f87171' : sw.armed ? '#45cf94' : 'var(--t3)'}; margin-top:3px;">${esc(swStatusText)}</div>` : ''}
+            </div>
+            <button data-toggle-software class="toggle-pill ${sw.enabled ? 'on' : ''}" title="Toggle software mode"></button>
+          </div>
+          <div data-style="display:flex; align-items:center; justify-content:space-between; gap:12px; padding-top:12px; border-top:1px solid rgba(255,255,255,0.06);">
+            <span data-style="font-size:var(--fs-body); font-weight:500; color:var(--t2);">Start with Windows (hidden in the tray)</span>
+            <button data-toggle-autostart class="toggle-pill ${s.autostart ? 'on' : ''}" title="Toggle Start with Windows"></button>
+          </div>
+        </div>
+      ` : ''}
+
+      ${sw.enabled ? `
+        <div class="surf" data-style="border-radius:16px; padding:16px 20px; display:flex; align-items:center; justify-content:space-between; gap:12px;">
+          <span data-style="font-size:var(--fs-section); font-weight:600;">Profiles</span>
+          <div data-style="display:inline-flex; gap:4px; padding:4px; border-radius:10px; background:var(--bg-canvas);">
+            ${[1, 2, 3, 4, 5].map(n => `
+              <button data-profile-count="${n}" class="mono" data-style="padding:5px 12px; border-radius:7px; font-size:var(--fs-control); font-weight:600; background:${s.writableSlots.length === n ? 'var(--a)' : 'transparent'}; color:${s.writableSlots.length === n ? 'var(--a-fg)' : 'var(--t2)'};">${n}</button>
+            `).join('')}
+          </div>
+        </div>
+      ` : ''}
 
       ${s.writableSlots.length > 1 ? `
         <div class="surf" data-style="border-radius:16px; padding:16px 20px; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px;">
@@ -1256,7 +1304,10 @@ function renderSettingsMain() {
             <div data-style="font-size:var(--fs-section); font-weight:600;">Restore Points</div>
             <div data-style="font-size:var(--fs-label); color:var(--t3); margin-top:2px;">Saved automatically before every write to your mouse.</div>
           </div>
-          ${latestForActive ? `<button data-restore-backup="${esc(latestForActive.file)}" class="mini-btn accent">Restore Previous</button>` : ''}
+          <div data-style="display:flex; align-items:center; gap:8px;">
+            <button data-backup-all class="mini-btn">Back up all profiles</button>
+            ${latestForActive ? `<button data-restore-backup="${esc(latestForActive.file)}" class="mini-btn accent">Restore Previous</button>` : ''}
+          </div>
         </div>
         ${unifiedBackups.length === 0 ? `<div data-style="font-size:var(--fs-control); color:var(--t3);">No restore points yet.</div>` : unifiedBackups.map(bk => `
           <div data-style="padding:10px 14px; border-radius:11px; background:var(--bg-canvas); display:flex; align-items:center; justify-content:space-between;">
@@ -1321,6 +1372,8 @@ function render() {
   let mainHtml = '';
   if (s.loading) {
     mainHtml = `<div class="empty-stage"><div data-style="font-size:var(--fs-section); color:var(--t2);">Connecting to mouse…</div></div>`;
+  } else if (s.tab === 'settings') {
+    mainHtml = renderSettingsMain();
   } else if (!s.connected || !s.settings) {
     mainHtml = `
       <div class="empty-stage">
@@ -1344,6 +1397,28 @@ function render() {
 
   const mount = document.getElementById('mount');
   mount.innerHTML = `
+    <div class="titlebar" data-tauri-drag-region>
+      <div class="titlebar-brand">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none">
+          <rect x="6" y="2.5" width="12" height="19" rx="6" fill="#f0f1f5"/>
+          <rect x="11" y="6" width="2" height="4.5" rx="1" fill="#17181d"/>
+          <circle cx="17.5" cy="17.5" r="4.5" fill="var(--a)"/>
+          <circle cx="17.5" cy="17.5" r="1.6" fill="#ffffff"/>
+        </svg>
+        <span>Mouse Settings</span>
+      </div>
+      <div class="titlebar-controls">
+        <button class="titlebar-btn" data-win-min title="Minimize" aria-label="Minimize">
+          <svg width="10" height="10" viewBox="0 0 10 10" fill="none"><path d="M1 5h8" stroke="currentColor" stroke-width="1.2"/></svg>
+        </button>
+        <button class="titlebar-btn" data-win-max title="Maximize" aria-label="Maximize">
+          <svg width="10" height="10" viewBox="0 0 10 10" fill="none"><rect x="1.5" y="1.5" width="7" height="7" rx="1" stroke="currentColor" stroke-width="1.2"/></svg>
+        </button>
+        <button class="titlebar-btn close" data-win-close title="${s.software?.enabled ? 'Hide to tray' : 'Close'}" aria-label="Close">
+          <svg width="10" height="10" viewBox="0 0 10 10" fill="none"><path d="M2 2l6 6M8 2L2 8" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+    </div>
     <div class="win">
       <aside class="sidebar">
         <div>
@@ -1357,6 +1432,9 @@ function render() {
                 ${s.saveState === 'saving' ? 'Saving…' : s.saveState === 'error' ? 'Error' : 'Saved'}
               </span>
             </div>
+            ${s.connected && s.info?.mode === 'software' ? `
+              <div data-style="display:inline-flex; align-items:center; gap:6px; align-self:flex-start; margin-top:2px; padding:3px 8px; border-radius:7px; background:var(--a-soft); color:var(--a); font-size:11px; font-weight:600;">Controlled by this app</div>
+            ` : ''}
             ${s.connected ? `
               <div class="profile-seg" data-style="grid-template-columns:repeat(${s.writableSlots.length}, 1fr);">
                 ${s.writableSlots.map((addr, idx) => `
@@ -1897,8 +1975,10 @@ document.addEventListener('keydown', e => {
     const mod = e.ctrlKey || e.metaKey;
     const m = state.macroStudio.draft;
     if (state.macroStudio.phase === 'pick-type' && !inInput && !mod && !e.altKey && e.key >= '1' && e.key <= '3') {
+      const picked = MACRO_TYPES[Number(e.key) - 1];
+      if (!picked || picked.disabled) return;
       e.preventDefault();
-      m.mode = MACRO_TYPES[Number(e.key) - 1].id;
+      m.mode = picked.id;
       state.macroStudio.phase = 'edit';
       state.macroStudio.addMenuOpen = true;
       SFX.bind();
@@ -2593,6 +2673,7 @@ document.addEventListener('click', async e => {
     return;
   }
   if (btn.dataset.pickMacroType && state.macroStudio) {
+    if (MACRO_TYPES.find(t => t.id === btn.dataset.pickMacroType)?.disabled) return;
     state.macroStudio.draft.mode = btn.dataset.pickMacroType;
     state.macroStudio.phase = 'edit';
     state.macroStudio.addMenuOpen = true;
@@ -2724,7 +2805,60 @@ document.addEventListener('click', async e => {
     state.settings.lighting[other] = clone(state.settings.lighting[state.selectedZone]);
     scheduleAutoSave('Lighting zones synced'); return;
   }
+  if ('winMin' in btn.dataset) { win.minimize(); return; }
+  if ('winMax' in btn.dataset) { win.toggleMaximize(); return; }
+  if ('winClose' in btn.dataset) { win.close(); return; }
   if ('toggleRaw' in btn.dataset) { state.showRaw = !state.showRaw; render(); return; }
+  if ('toggleSoftware' in btn.dataset) {
+    const next = !state.software.enabled;
+    try {
+      await exclusive(async () => {
+        if (state.settings && state.base && !equal(state.settings, state.base)) {
+          await settleAutoSave();
+        }
+        state.software = await api.setSoftwareMode(next);
+        await loadMouse();
+        SFX.click();
+      });
+    } catch (err) { showToast(err?.message || String(err), { err: true }); }
+    return;
+  }
+  if ('toggleAutostart' in btn.dataset) {
+    try {
+      state.autostart = Boolean(await api.setAutostart(!state.autostart));
+      SFX.click();
+      render();
+    } catch (err) { showToast(err?.message || String(err), { err: true }); }
+    return;
+  }
+  if (btn.dataset.profileCount) {
+    const count = Number(btn.dataset.profileCount);
+    if (count === state.writableSlots.length) return;
+    try {
+      await exclusive(async () => {
+        if (!(await settleAutoSave())) {
+          showToast("Couldn't save your last change before changing profiles.", { err: true });
+          return;
+        }
+        await api.setProfileCount(count);
+        await loadMouse();
+        SFX.bind();
+        showToast(`${count} profile${count === 1 ? '' : 's'} active`);
+      });
+    } catch (err) { showToast(err?.message || String(err), { err: true }); }
+    return;
+  }
+  if ('backupAll' in btn.dataset) {
+    try {
+      await exclusive(async () => {
+        const files = await api.backupAllProfiles();
+        state.backups = await api.listBackups().catch(() => state.backups);
+        SFX.bind();
+        showToast(`Backed up ${files.length} profile${files.length === 1 ? '' : 's'}`);
+      });
+    } catch (err) { showToast(err?.message || String(err), { err: true }); }
+    return;
+  }
   if ('refresh' in btn.dataset) { exclusive(loadMouse); return; }
   if (btn.dataset.restoreBackup) {
     const file = btn.dataset.restoreBackup;
@@ -2867,6 +3001,47 @@ document.addEventListener('change', e => {
     SFX.bind();
     scheduleAutoSave(`${snapped} DPI`);
   }
+});
+
+listen('software-status', status => {
+  if (!status) return;
+  const prev = state.software;
+  state.software = status;
+  if (prev && (prev.enabled !== status.enabled || (prev.armed !== status.armed && status.armed))) {
+    exclusive(loadMouse);
+  } else {
+    render();
+  }
+});
+
+listen('mouse-button-pressed', payload => {
+  const slot = payload?.slot;
+  if (typeof slot !== 'number' || !SLOT_META[slot]) return;
+  const card = document.querySelector(`.slot-card[data-slot="${slot}"]`);
+  if (card) {
+    card.classList.remove('flash');
+    void card.offsetWidth;
+    card.classList.add('flash');
+  }
+});
+
+listen('dpi-changed', payload => {
+  if (!state.settings || !state.settings.dpiStages?.length) return;
+  const stage = typeof payload?.stage === 'number'
+    ? Math.max(0, Math.min(payload.stage, state.settings.dpiStages.length - 1))
+    : state.selectedStage;
+  state.selectedStage = stage;
+  if (state.tab === 'dpi') render();
+});
+
+listen('profile-changed', payload => {
+  const addr = payload?.address;
+  if (typeof addr !== 'number' || addr === state.address) return;
+  exclusive(async () => {
+    await cancelAutoSave();
+    await loadProfile(addr);
+    render();
+  });
 });
 
 loadMouse();
