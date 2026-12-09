@@ -2813,8 +2813,9 @@ document.addEventListener('click', async e => {
     const next = !state.software.enabled;
     try {
       await exclusive(async () => {
-        if (state.settings && state.base && !equal(state.settings, state.base)) {
-          await settleAutoSave();
+        if (!(await settleAutoSave())) {
+          showToast("Couldn't save your last change before switching mode.", { err: true });
+          return;
         }
         state.software = await api.setSoftwareMode(next);
         await loadMouse();
@@ -3038,7 +3039,9 @@ listen('profile-changed', payload => {
   const addr = payload?.address;
   if (typeof addr !== 'number' || addr === state.address) return;
   exclusive(async () => {
-    await cancelAutoSave();
+    // The mouse switched profile: finish saving the last edit to the old one first.
+    await settleAutoSave();
+    if (addr === state.address) return;
     await loadProfile(addr);
     render();
   });

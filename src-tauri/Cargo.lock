@@ -2064,7 +2064,7 @@ dependencies = [
 
 [[package]]
 name = "mouse-settings"
-version = "2.2.0"
+version = "2.3.0"
 dependencies = [
  "hidapi",
  "serde",

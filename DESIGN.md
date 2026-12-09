@@ -1,6 +1,6 @@
 # Mouse Settings design
 
-**Character:** clean, fixed-size, self-explanatory, dark-first. Pure onboard memory only (no Host Mode, no per-game background watcher, no Actions).
+**Character:** clean, fixed-size, self-explanatory, dark-first. Software mode (the app controls the mouse while it runs, like G Hub) by default on Windows; onboard-memory editing when it's off. No per-game background watcher, no Actions.
 
 ## Tokens (see `src/app.css`)
 - **Soft dark tonal layers (no harsh borders):** `#17181d` sidebar, `#131417` canvas, `#1e2025` cards, `#272a31` / `#323640` active controls, with a subtle top-edge light catch (`inset 0 1px 0 rgba(255, 255, 255, 0.045)`).
@@ -18,5 +18,5 @@
 
 ## Rules
 - **Self-explanatory UI:** no instructional filler text.
-- Nothing reaches the mouse without the confirm dialog listing every change.
+- Edits save and apply on their own (no Save button). Software mode never writes to the mouse's memory.
 - Unknown values are preserved byte-for-byte intact.

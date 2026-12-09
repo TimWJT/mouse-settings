@@ -1,8 +1,13 @@
 # Mouse Settings
 
-An offline settings app for gaming mice. It currently supports only the **Logitech G502 HERO** (wired, USB `046D:C08B`). It edits the profiles stored on the mouse itself: DPI stages, polling rate, buttons (normal and G-Shift) and the two lighting zones. Once saved, the settings live in the mouse and work on any PC without software.
+An offline settings app for gaming mice. It currently supports only the **Logitech G502 HERO** (wired, USB `046D:C08B`). It sets DPI stages, polling rate, buttons (normal and G-Shift), macros and the two lighting zones.
 
-No account, no network access, no background service.
+It has two modes:
+
+- **Software mode** (Windows, on by default): like Logitech G Hub, the app controls the mouse while it runs. Changes apply straight away and never write to the mouse's memory. Keys, macros, DPI and profile buttons are run by the app; left, right, middle, back and forward stay on the mouse. Closing the window keeps it running in the tray; **Quit** in the tray menu gives the mouse back to its own settings.
+- **Onboard mode** (software mode off, and always on Mac and Linux): the app edits the profiles stored on the mouse itself, so they work on any PC without software.
+
+No account, no network access.
 
 Unofficial: not made by, affiliated with or endorsed by Logitech. Source: https://github.com/TimWJT/mouse-settings.
 
@@ -14,11 +19,21 @@ Unofficial: not made by, affiliated with or endorsed by Logitech. Source: https:
 
 On a Mac or Linux? The same page lists every other file under **Other downloads**. Close Logitech G Hub before you open the app.
 
+## Software mode
+
+- **Turn it on or off:** Settings → **Software mode**, or the tray icon's menu.
+- **Start with Windows:** Settings → **Start with Windows**. The app then starts hidden in the tray.
+- **Profiles:** software mode keeps its own 5 profiles (copied from the mouse the first time) in `%APPDATA%\com.mousesettings.desktop\software.json`. Settings → **Profiles** sets how many are in use.
+- **Macros:** No Repeat, While Holding and Toggle. Anything a macro holds down is let go when it stops.
+- **Tilt left/right** scroll sideways, repeating while held.
+- **If the app is closed by force** (Task Manager, crash), unplug and replug the mouse to give it back its own settings.
+- Software mode never writes to the mouse's memory, so it can't wear it out or damage a profile.
+
 ## How it keeps your mouse safe
 
 1. **Edits start from what's on the mouse.** The app reads the profile, you change things, and on save it re-reads the profile and changes only the fields you touched. If the profile on the mouse changed since you loaded it, nothing is written and you're asked to Refresh. Anything it doesn't understand (macros, unknown lighting effects, reserved bytes) is kept byte for byte.
 2. **Checks before writing.** It refuses unless: the profile's checksum is valid, the mouse uses 256-byte memory sectors, the profile list's checksum is valid, and the profile slot is switched on in that list. It never writes the profile list (sector 0) or the factory profiles.
-3. **Backup first.** The old profile is saved to the app's data folder before every write. If the backup fails, nothing is written. Restore any backup from the **Backups** button in the top bar.
+3. **Backup first.** The old profile is saved to the app's data folder before every write. If the backup fails, nothing is written. Restore any backup from Settings → **Restore Points**; **Back up all profiles** saves every profile at once.
 4. **Read-back.** After writing, it reads the profile back and compares every byte. If anything fails once writing has started, the error names the backup to restore.
 
 ## Running it
@@ -71,7 +86,9 @@ Clean-room: written from public sources only, with no Logitech code and nothing 
 | Lighting: off and fixed colour | libratbag; fixed confirmed in the real dump | High |
 | Lighting: breathing and colour cycle byte layout | libratbag | **Medium: confirm on the mouse** |
 | Which lighting zone is the logo and which the DPI lights | not known | Labelled "zone 1/2" |
-| Which slot is which physical G-button (slots 6–11) | not known | Labelled "Button 6…11" |
+| Which slot is which physical G-button | checked on a real G502 HERO (button-press events) | High |
+| Software mode: `0x8110` button spy/remap, `0x2201` DPI, `0x8060` report rate, `0x8070` lighting | Logitech's public feature docs, Solaar, libratbag; checked on a real G502 HERO | High |
+| Onboard macro byte layout for mouse buttons and repeats | not documented anywhere public | **Low: only matters for a later "Save to mouse"** |
 
 First check on real hardware: press Refresh and compare what the app shows with what the buttons actually do now. If they match, the medium-confidence rows are right.
 
@@ -83,9 +100,18 @@ src-tauri/src/
   worker.rs      one thread owns the USB handle and runs jobs in order
   hidpp/         HID++ 2.0 framing, feature-index cache, hidapi transport
   device.rs      onboard-profile operations and the write safety checks
+  software.rs    software mode: its profiles file, taking and giving back control
+  engine.rs      what each button press does in software mode
+  live.rs        live HID++ calls (DPI, report rate, lighting, buttons)
+  input.rs       sends keys, mouse buttons and macros to Windows
+  macros.rs      onboard macro codec
+  autostart.rs   Start with Windows
   profile.rs     lossless 256-byte profile codec
   backup.rs      backup files
   mock.rs        simulated mouse for tests
+src-tauri/examples/
+  probe.rs       read-only check of what the mouse supports
+  restore.rs     gives the mouse back if the app was killed
 src/
   main.js        page: render + collect edits
   model.js       labels, key codes, change summaries (unit-tested)
