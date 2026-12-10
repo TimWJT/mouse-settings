@@ -168,11 +168,9 @@ impl Engine {
             let down = held & bit != 0;
             if down {
                 out.push(Action::Pressed { slot });
-            }
-            if self.native & bit != 0 {
-                continue;
-            }
-            if down {
+                if self.native & bit != 0 {
+                    continue;
+                }
                 let Some(s) = &self.settings else { continue };
                 let layer = if self.gshift_held { &s.gshift_buttons } else { &s.buttons };
                 let b = layer.get(slot).copied().unwrap_or(Binding::Disabled);

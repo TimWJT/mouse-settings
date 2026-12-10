@@ -3009,7 +3009,10 @@ listen('software-status', status => {
   const prev = state.software;
   state.software = status;
   if (prev && (prev.enabled !== status.enabled || (prev.armed !== status.armed && status.armed))) {
-    exclusive(loadMouse);
+    exclusive(async () => {
+      await settleAutoSave();
+      await loadMouse();
+    });
   } else {
     render();
   }

@@ -74,8 +74,21 @@ fn from_hex(s: &str) -> Option<Vec<u8>> {
 }
 
 impl Store {
+    /// The saved settings, or defaults if there are none. A file that can't be read is
+    /// moved aside (`software.bad-<time>.json`) rather than overwritten, so its macros
+    /// aren't lost for good.
     pub fn load(path: &Path) -> Store {
-        fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        let Ok(bytes) = fs::read(path) else { return Store::default() };
+        match serde_json::from_slice(&bytes) {
+            Ok(s) => s,
+            Err(_) => {
+                let secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                let _ = fs::rename(path, path.with_extension(format!("bad-{secs}.json")));
+                Store::default()
+            }
+        }
     }
 
     /// Writes the file through a temporary one, so a crash can't leave half a file.
@@ -86,7 +99,12 @@ impl Store {
         }
         let tmp = path.with_extension("json.tmp");
         let text = serde_json::to_vec_pretty(self).map_err(|e| Error::Invalid(e.to_string()))?;
-        fs::write(&tmp, text).map_err(fail)?;
+        {
+            use std::io::Write;
+            let mut f = fs::File::create(&tmp).map_err(fail)?;
+            f.write_all(&text).map_err(fail)?;
+            f.sync_all().map_err(fail)?;
+        }
         fs::rename(&tmp, path).map_err(fail)
     }
 }
@@ -271,7 +289,10 @@ impl Soft {
         m.set_mode(false)?;
         let count = m.spy_button_count()?;
         if self.orig_map.is_none() {
-            self.orig_map = Some(m.spy_map(count)?);
+            // A slot sending nothing means an earlier run (crash, kill, log off) left the
+            // mouse diverted: its real map is the default 1..=count.
+            let read = m.spy_map(count)?;
+            self.orig_map = Some(if read.contains(&0) { (1..=count).collect() } else { read });
         }
         m.start_spy()?;
         // Lighting is optional: a failure here leaves the LEDs as they were.
@@ -401,6 +422,11 @@ impl Soft {
         }
     }
 
+    /// True once this run has taken control of the mouse (it may still be diverted).
+    pub fn ever_armed(&self) -> bool {
+        self.orig_map.is_some()
+    }
+
     /// The connection was lost.
     pub fn lost(&mut self) {
         self.gave_up = false;
@@ -440,16 +466,23 @@ impl Soft {
         // Debug builds log every button event, for checking the bit → button order.
         #[cfg(debug_assertions)]
         eprintln!("buttons held {held:#06X}");
+        // Every action runs even if one fails (a key-up skipped here would stay stuck,
+        // since the engine already forgot the button); the first error is returned after.
+        let mut first: Option<Error> = None;
         for action in self.engine.on_buttons(held) {
             #[cfg(debug_assertions)]
             eprintln!("  {action:?}");
             match action {
                 Action::Send(inputs) => self.runner.sink().send(&inputs),
-                Action::SetDpi(dpi) => {
-                    m.set_dpi(dpi)?;
-                    self.applied_dpi = Some(dpi);
-                    (self.emit)("dpi-changed", json!({ "dpi": dpi, "stage": self.engine.stage() }));
-                }
+                Action::SetDpi(dpi) => match m.set_dpi(dpi) {
+                    Ok(()) => {
+                        self.applied_dpi = Some(dpi);
+                        (self.emit)("dpi-changed", json!({ "dpi": dpi, "stage": self.engine.stage() }));
+                    }
+                    Err(e) => {
+                        first.get_or_insert(e);
+                    }
+                },
                 Action::StartMacro { slot, id, repeat } => {
                     if let Some(def) = self.engine.macro_def(id).cloned() {
                         self.runner.start(slot, &def, repeat);
@@ -472,12 +505,14 @@ impl Soft {
                     if let Err(e) = self.set_active(next) {
                         self.fail(&e);
                     }
-                    self.apply(m)?;
+                    if let Err(e) = self.apply(m) {
+                        first.get_or_insert(e);
+                    }
                 }
                 Action::Pressed { slot } => (self.emit)("mouse-button-pressed", json!({ "slot": slot })),
             }
         }
-        Ok(())
+        first.map_or(Ok(()), Err)
     }
 
     // ---- What the page's commands do in software mode ----

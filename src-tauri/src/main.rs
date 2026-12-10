@@ -287,7 +287,19 @@ fn status_of(s: &Session) -> Status {
 #[tauri::command]
 async fn set_software_mode(app: State<'_, App>, handle: AppHandle, enabled: bool) -> Result<Status, String> {
     let soft = enabled.then(|| app.new_soft(Store::load(&app.store_path)));
-    let status = app.worker.session(move |s| switch_software(s, soft)).await?;
+    let status = match app.worker.session(move |s| switch_software(s, soft)).await {
+        Ok(st) => st,
+        Err(e) => {
+            // Software mode may have ended anyway (say, the mouse couldn't be handed back):
+            // keep the tray and page in step with what really happened, then report it.
+            if let Ok(real) = app.worker.session(|s| Ok(status_of(s))).await {
+                app.software_on.store(real.enabled, Ordering::SeqCst);
+                (app.emit)("software-status", serde_json::json!(real));
+                let _ = soft_item_sync(&handle, real.enabled);
+            }
+            return Err(e.to_string());
+        }
+    };
     app.software_on.store(status.enabled, Ordering::SeqCst);
     (app.emit)("software-status", serde_json::json!(status));
     let _ = soft_item_sync(&handle, status.enabled);
@@ -364,8 +376,7 @@ fn build_tray(app: &tauri::App, software_on: bool) -> tauri::Result<()> {
                 let soft = on.then(|| state.new_soft(Store::load(&state.store_path)));
                 let status = state
                     .worker
-                    .session_blocking(Duration::from_secs(5), move |s| switch_software(s, soft))
-                    .and_then(|r| r.ok());
+                    .session_blocking(Duration::from_secs(5), move |s| switch_software(s, soft).unwrap_or_else(|_| status_of(s)));
                 if let Some(status) = status {
                     state.software_on.store(status.enabled, Ordering::SeqCst);
                     let _ = app.emit("software-status", serde_json::json!(status));

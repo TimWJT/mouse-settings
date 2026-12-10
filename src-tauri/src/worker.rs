@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
-use crate::device::Mouse;
+use crate::device::{Mode, Mouse};
 use crate::error::Error;
 use crate::hidpp::Transport;
 use crate::software::Soft;
@@ -58,12 +58,27 @@ impl Session {
     /// Takes software mode out of the session, giving the mouse back first.
     pub fn stop_software(&mut self) -> Result<(), Error> {
         let Some(mut soft) = self.soft.take() else { return Ok(()) };
-        let result = match self.mouse.as_mut() {
+        let mut result = match self.mouse.as_mut() {
             Some(m) if soft.armed => soft.disarm(m),
             _ => Ok(()),
         };
-        if matches!(&result, Err(e) if e.drops_connection()) {
+        let dropped = matches!(&result, Err(e) if e.drops_connection());
+        if dropped {
             self.mouse = None;
+        }
+        // The connection dropped after taking control (or just now): the mouse may still be
+        // in host mode with its buttons diverted. Reopen it and hand it back if so.
+        if soft.ever_armed() && self.mouse.is_none() {
+            if let Ok(t) = (self.open)() {
+                let mut m = Mouse::new(t);
+                let _ = m.hidpp.drain();
+                if matches!(m.mode(), Ok(Mode::Host)) {
+                    result = soft.disarm(&mut m);
+                } else if dropped {
+                    result = Ok(());
+                }
+                self.mouse = Some(m);
+            }
         }
         result
     }

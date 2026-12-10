@@ -353,3 +353,94 @@ fn backup_all_saves_every_profile_in_use() {
     }
     assert!(r.sim().writes_started.is_empty());
 }
+
+#[test]
+fn release_after_a_button_turns_native_still_lets_go() {
+    let mut e = Engine::default();
+    let mut s = sample().settings();
+    s.buttons[5] = Binding::Key { modifiers: 0, key: 0x06 };
+    e.set_settings(s.clone(), true);
+    e.button_map(&(1..=11).collect::<Vec<u8>>());
+    assert!(e.on_buttons(1 << 5).contains(&Action::Send(vec![Input::Key { usage: 0x06, down: true }])));
+    // While held, an autosave rebinds the slot to a plain mouse button (handled by the mouse).
+    s.buttons[5] = Binding::Mouse { button: 1 };
+    e.set_settings(s, false);
+    e.button_map(&(1..=11).collect::<Vec<u8>>());
+    assert!(e.on_buttons(0).contains(&Action::Send(vec![Input::Key { usage: 0x06, down: false }])));
+}
+
+#[test]
+fn a_map_left_cleared_by_a_crash_is_not_taken_as_the_original() {
+    let dir = temp_dir();
+    let mut m = Mouse::new(MockMouse::new());
+    m.hidpp.transport_mut().spy_map = vec![1, 2, 3, 4, 5, 0, 0, 0, 0, 0, 0];
+    let mut soft = Soft::new(
+        dir.join("software.json"),
+        dir.join("backups"),
+        Store::default(),
+        Arc::new(Recorder::default()),
+        Arc::new(|_: &str, _| {}),
+    );
+    soft.arm(&mut m).unwrap();
+    soft.disarm(&mut m).unwrap();
+    assert_eq!(m.hidpp.transport_mut().spy_map, (1..=11).collect::<Vec<u8>>());
+}
+
+#[test]
+fn an_unreadable_settings_file_is_kept_aside_not_overwritten() {
+    let dir = temp_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("software.json");
+    std::fs::write(&path, b"{ not json").unwrap();
+    let store = Store::load(&path);
+    assert_eq!(store.profile_count, 0);
+    assert!(!path.exists());
+    let kept: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with("software.bad-"))
+        .collect();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(std::fs::read(kept[0].path()).unwrap(), b"{ not json");
+}
+
+/// Real Windows typing through the app's macro runner. Types into whatever window has focus,
+/// so it only runs on request with an empty Notepad in front:
+/// `cargo test real_macros_type_and_let_go -- --ignored`. Expected text: `hi` then `xxx…`.
+#[cfg(windows)]
+#[test]
+#[ignore]
+fn real_macros_type_and_let_go() {
+    use crate::input::{platform_sink, Runner};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    let key = |code| [Step::KeyDown { code, modifiers: 0 }, Step::Delay { ms: 20 }, Step::KeyUp { code, modifiers: 0 }];
+    let mk = |mode, steps: Vec<Step>| Macro { id: Some(6), name: "t".into(), mode, steps, offset: 0x30 };
+    let mut runner = Runner::new(platform_sink());
+
+    // No Repeat: types "hi" once.
+    let once = mk(MacroMode::Once, [key(0x0B), key(0x0C)].concat());
+    runner.start(5, &once, false);
+    std::thread::sleep(Duration::from_millis(400));
+
+    // While Holding / Toggle: repeats "x" until stopped.
+    let mut steps = key(0x1B).to_vec();
+    steps.push(Step::Delay { ms: 60 });
+    runner.start(6, &mk(MacroMode::Hold, steps), true);
+    std::thread::sleep(Duration::from_millis(400));
+    runner.stop(6);
+
+    // Stopped mid-hold: Shift must be let go.
+    let held = vec![Step::KeyDown { code: 0xE1, modifiers: 0 }, Step::Delay { ms: 5000 }];
+    runner.start(7, &mk(MacroMode::Hold, held), true);
+    std::thread::sleep(Duration::from_millis(200));
+    // SAFETY: plain Win32 query.
+    let shift_while = unsafe { GetAsyncKeyState(0x10) } as u16 & 0x8000 != 0;
+    runner.stop_all();
+    std::thread::sleep(Duration::from_millis(100));
+    let shift_after = unsafe { GetAsyncKeyState(0x10) } as u16 & 0x8000 != 0;
+    assert!(shift_while, "Shift was held by the macro");
+    assert!(!shift_after, "Shift was let go when the macro stopped");
+    for vk in [0x10u16, 0x11, 0x12, 0x48, 0x49, 0x58] {
+        assert_eq!(unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000, 0, "key {vk:#x} stuck");
+    }
+}
