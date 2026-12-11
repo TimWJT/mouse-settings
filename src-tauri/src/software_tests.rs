@@ -129,7 +129,7 @@ fn edits_apply_live_and_only_what_changed() {
     assert!(r.sim().writes_started.is_empty());
 
     // Saved in the app's file: a fresh start reads it back.
-    let store = Store::load(&r.dir.join("software.json"));
+    let store = Store::load(&r.dir.join("software.json")).unwrap();
     assert_eq!(store.profile_count, 1);
     let again = Soft::new(r.dir.join("software.json"), r.dir.join("b"), store, r.sink.clone(), Arc::new(|_: &str, _| {}));
     assert_eq!(again.read_profile(1).unwrap().settings().buttons[0], Binding::Key { modifiers: 1, key: 0x06 });
@@ -392,7 +392,7 @@ fn an_unreadable_settings_file_is_kept_aside_not_overwritten() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("software.json");
     std::fs::write(&path, b"{ not json").unwrap();
-    let store = Store::load(&path);
+    let store = Store::load(&path).unwrap();
     assert_eq!(store.profile_count, 0);
     assert!(!path.exists());
     let kept: Vec<_> = std::fs::read_dir(&dir)
@@ -402,6 +402,30 @@ fn an_unreadable_settings_file_is_kept_aside_not_overwritten() {
         .collect();
     assert_eq!(kept.len(), 1);
     assert_eq!(std::fs::read(kept[0].path()).unwrap(), b"{ not json");
+}
+
+#[test]
+fn held_key_bindings_repeat_and_stop_on_release() {
+    let mut e = Engine::default();
+    let mut s = crate::profile::tests::sample().settings();
+    s.buttons[5] = Binding::Key { modifiers: 1, key: 0x2A }; // Ctrl+Backspace
+    s.buttons[6] = Binding::Key { modifiers: 2, key: 0 }; // Shift alone: no repeat
+    e.set_settings(s, true);
+    assert!(e.on_buttons(1 << 5).contains(&Action::KeyRepeat { slot: 5, usage: 0x2A }));
+    let up = e.on_buttons(0);
+    assert_eq!(up[0], Action::KeyRepeatStop { slot: 5 }, "stop repeating before the key goes up");
+    assert!(!e.on_buttons(1 << 6).iter().any(|a| matches!(a, Action::KeyRepeat { .. })));
+}
+
+#[test]
+fn a_settings_file_that_cant_be_read_is_an_error_not_defaults() {
+    // A folder where the file should be: reading fails with something other than "not found".
+    let dir = temp_dir();
+    let path = dir.join("software.json");
+    std::fs::create_dir_all(&path).unwrap();
+    assert!(Store::load(&path).is_err());
+    assert!(path.exists(), "left alone");
+    assert!(Store::load(&dir.join("missing.json")).unwrap().software_mode, "no file yet: defaults");
 }
 
 /// Real Windows typing through the app's macro runner. Types into whatever window has focus,

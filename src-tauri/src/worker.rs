@@ -29,6 +29,9 @@ pub struct Session {
     open: Opener,
     mouse: Option<Mouse<Box<dyn Transport>>>,
     pub soft: Option<Soft>,
+    /// Why software mode isn't on when it should be (its settings file couldn't be read).
+    /// Shown as its status until software mode is switched again.
+    pub note: Option<String>,
 }
 
 impl Session {
@@ -172,12 +175,12 @@ pub struct Worker {
 }
 
 impl Worker {
-    pub fn spawn(open: Opener, soft: Option<Soft>) -> Worker {
+    pub fn spawn(open: Opener, soft: Option<Soft>, note: Option<String>) -> Worker {
         let (jobs, inbox) = mpsc::channel::<Job>();
         thread::Builder::new()
             .name("g502-usb".into())
             .spawn(move || {
-                let mut session = Session { open, mouse: None, soft };
+                let mut session = Session { open, mouse: None, soft, note };
                 // Arm straight away, so the page's first questions see software mode.
                 if catch_unwind(AssertUnwindSafe(|| session.tick())).is_err() {
                     session.disconnect();

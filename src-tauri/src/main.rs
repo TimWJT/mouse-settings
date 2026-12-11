@@ -278,7 +278,7 @@ fn status_of(s: &Session) -> Status {
     s.soft.as_ref().map(|x| x.status()).unwrap_or(Status {
         enabled: false,
         armed: false,
-        last_error: None,
+        last_error: s.note.clone(),
         supported: cfg!(windows),
     })
 }
@@ -286,7 +286,10 @@ fn status_of(s: &Session) -> Status {
 /// Turns software mode on or off (off gives the mouse back to its onboard profiles).
 #[tauri::command]
 async fn set_software_mode(app: State<'_, App>, handle: AppHandle, enabled: bool) -> Result<Status, String> {
-    let soft = enabled.then(|| app.new_soft(Store::load(&app.store_path)));
+    let soft = match enabled.then(|| Store::load(&app.store_path)).transpose() {
+        Ok(store) => store.map(|s| app.new_soft(s)),
+        Err(e) => return Err(e.to_string()),
+    };
     let status = match app.worker.session(move |s| switch_software(s, soft)).await {
         Ok(st) => st,
         Err(e) => {
@@ -308,6 +311,7 @@ async fn set_software_mode(app: State<'_, App>, handle: AppHandle, enabled: bool
 
 /// Turns software mode on (`Some`) or off (`None`) inside the worker.
 fn switch_software(s: &mut Session, soft: Option<Soft>) -> Result<Status, Error> {
+    s.note = None;
     match soft {
         Some(mut new) => {
             if !cfg!(windows) {
@@ -371,17 +375,9 @@ fn build_tray(app: &tauri::App, software_on: bool) -> tauri::Result<()> {
             "open" => show_window(app),
             "quit" => app.exit(0),
             "software" => {
-                let state = app.state::<App>();
-                let on = !state.software_on.load(Ordering::SeqCst);
-                let soft = on.then(|| state.new_soft(Store::load(&state.store_path)));
-                let status = state
-                    .worker
-                    .session_blocking(Duration::from_secs(5), move |s| switch_software(s, soft).unwrap_or_else(|_| status_of(s)));
-                if let Some(status) = status {
-                    state.software_on.store(status.enabled, Ordering::SeqCst);
-                    let _ = app.emit("software-status", serde_json::json!(status));
-                }
-                let _ = soft_item_sync(app, state.software_on.load(Ordering::SeqCst));
+                // Off the UI thread: switching can wait on the mouse for a while.
+                let app = app.clone();
+                std::thread::spawn(move || toggle_from_tray(&app));
             }
             _ => {}
         })
@@ -395,6 +391,40 @@ fn build_tray(app: &tauri::App, software_on: bool) -> tauri::Result<()> {
     }
     tray.build(app)?;
     Ok(())
+}
+
+/// The tray's "Software mode" item. A problem opens the window and shows it there,
+/// instead of the tick just flipping back.
+fn toggle_from_tray(app: &AppHandle) {
+    let state = app.state::<App>();
+    let on = !state.software_on.load(Ordering::SeqCst);
+    let mut problem: Option<String> = None;
+    let mut soft = None;
+    if on {
+        match Store::load(&state.store_path) {
+            Ok(store) => soft = Some(state.new_soft(store)),
+            Err(e) => problem = Some(e.to_string()),
+        }
+    }
+    if problem.is_none() {
+        let reply = state.worker.session_blocking(Duration::from_secs(30), move |s| {
+            let err = switch_software(s, soft).err().map(|e| e.to_string());
+            (status_of(s), err)
+        });
+        match reply {
+            Some((status, err)) => {
+                state.software_on.store(status.enabled, Ordering::SeqCst);
+                let _ = app.emit("software-status", serde_json::json!(status));
+                problem = err;
+            }
+            None => problem = Some("The mouse didn't answer in time. Try again from Settings.".into()),
+        }
+    }
+    let _ = soft_item_sync(app, state.software_on.load(Ordering::SeqCst));
+    if let Some(message) = problem {
+        show_window(app);
+        let _ = app.emit("app-error", serde_json::json!({ "message": message }));
+    }
 }
 
 /// Keeps the tray's tick in step after a toggle (the menu flips it itself on click, but a
@@ -420,13 +450,18 @@ fn main() {
             let emit: Emit = Arc::new(move |name, payload| {
                 let _ = handle.emit(name, payload);
             });
-            let store = Store::load(&store_path);
-            let on = cfg!(windows) && store.software_mode;
-            let soft = on.then(|| {
+            // A settings file that can't be read leaves software mode off (with the reason as
+            // its status) rather than starting empty and saving over it.
+            let (store, note) = match Store::load(&store_path) {
+                Ok(s) => (Some(s), None),
+                Err(e) => (None, Some(e.to_string())),
+            };
+            let on = cfg!(windows) && store.as_ref().is_some_and(|s| s.software_mode);
+            let soft = store.filter(|_| on).map(|store| {
                 Soft::new(store_path.clone(), backups.clone(), store, input::platform_sink(), emit.clone())
             });
             let state = App {
-                worker: Worker::spawn(open_mouse, soft),
+                worker: Worker::spawn(open_mouse, soft, note),
                 backups,
                 store_path,
                 emit,

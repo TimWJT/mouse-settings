@@ -39,6 +39,9 @@ pub const RETRY: Duration = Duration::from_secs(2);
 /// Tilt held: first repeat after this, then every `SCROLL_EVERY`.
 const SCROLL_DELAY: Duration = Duration::from_millis(350);
 const SCROLL_EVERY: Duration = Duration::from_millis(60);
+/// Key binding held: first repeat after this, then every `KEY_EVERY` (Windows' defaults).
+const KEY_DELAY: Duration = Duration::from_millis(500);
+const KEY_EVERY: Duration = Duration::from_millis(33);
 /// How often to check the mouse is still in host mode.
 const MODE_CHECK: Duration = Duration::from_secs(3);
 
@@ -74,19 +77,41 @@ fn from_hex(s: &str) -> Option<Vec<u8>> {
 }
 
 impl Store {
-    /// The saved settings, or defaults if there are none. A file that can't be read is
-    /// moved aside (`software.bad-<time>.json`) rather than overwritten, so its macros
-    /// aren't lost for good.
-    pub fn load(path: &Path) -> Store {
-        let Ok(bytes) = fs::read(path) else { return Store::default() };
+    /// The saved settings, or defaults if there's no file yet. A file that isn't valid JSON
+    /// is moved aside (`software.bad-<time>.json`) so its macros aren't lost for good. Any
+    /// other problem (say, antivirus or a sync app holding the file) is an error after a few
+    /// tries: starting empty would copy the mouse again and save over the real settings.
+    pub fn load(path: &Path) -> Result<Store, Error> {
+        let mut tries = 0;
+        let bytes = loop {
+            match fs::read(path) {
+                Ok(b) => break b,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Store::default()),
+                Err(e) if tries >= 4 => {
+                    return Err(Error::Invalid(format!(
+                        "Couldn't read the app's settings file ({e}), so software mode didn't start. Close anything that might be using {}, then turn software mode on again.",
+                        path.display()
+                    )))
+                }
+                Err(_) => {
+                    tries += 1;
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }
+        };
         match serde_json::from_slice(&bytes) {
-            Ok(s) => s,
+            Ok(s) => Ok(s),
             Err(_) => {
                 let secs = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_secs());
-                let _ = fs::rename(path, path.with_extension(format!("bad-{secs}.json")));
-                Store::default()
+                let aside = path.with_extension(format!("bad-{secs}.json"));
+                fs::rename(path, &aside).map_err(|e| {
+                    Error::Invalid(format!(
+                        "The app's settings file is damaged and couldn't be moved aside ({e}), so software mode didn't start."
+                    ))
+                })?;
+                Ok(Store::default())
             }
         }
     }
@@ -132,6 +157,9 @@ pub struct Soft {
     pub gave_up: bool,
     /// A held tilt: (slot, clicks, next repeat).
     scrolling: Option<(usize, i32, Instant)>,
+    /// A held key binding: (slot, key usage, next repeat). Only the latest one repeats,
+    /// like a keyboard.
+    repeating: Option<(usize, u8, Instant)>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -168,6 +196,7 @@ impl Soft {
             last_mode_check: Instant::now(),
             gave_up: false,
             scrolling: None,
+            repeating: None,
         };
         soft.engine.set_macros(&soft.store.macros);
         if let Some(s) = soft.active_settings() {
@@ -413,6 +442,7 @@ impl Soft {
     /// Stops macros and lets go of every key or button the app is holding down.
     pub fn release_everything(&mut self) {
         self.scrolling = None;
+        self.repeating = None;
         self.runner.stop_all();
         let actions = self.engine.release_all();
         for a in actions {
@@ -453,6 +483,12 @@ impl Soft {
                 self.scrolling = Some((slot, clicks, Instant::now() + SCROLL_EVERY));
             }
         }
+        if let Some((slot, usage, next)) = self.repeating {
+            if Instant::now() >= next {
+                self.runner.sink().send(&[Input::Key { usage, down: true }]);
+                self.repeating = Some((slot, usage, Instant::now() + KEY_EVERY));
+            }
+        }
         if self.last_mode_check.elapsed() >= MODE_CHECK {
             self.last_mode_check = Instant::now();
             if m.mode()? != Mode::Host {
@@ -489,6 +525,14 @@ impl Soft {
                     }
                 }
                 Action::StopMacro { slot } => self.runner.stop(slot),
+                Action::KeyRepeat { slot, usage } => {
+                    self.repeating = Some((slot, usage, Instant::now() + KEY_DELAY));
+                }
+                Action::KeyRepeatStop { slot } => {
+                    if matches!(self.repeating, Some((s, ..)) if s == slot) {
+                        self.repeating = None;
+                    }
+                }
                 Action::ScrollHold { slot, clicks } => {
                     self.runner.sink().send(&[Input::HWheel { clicks }]);
                     self.scrolling = Some((slot, clicks, Instant::now() + SCROLL_DELAY));

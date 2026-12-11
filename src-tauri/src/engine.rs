@@ -48,6 +48,10 @@ pub enum Action {
     /// Scroll sideways now and keep repeating while `slot` is held (`clicks` < 0 = left).
     ScrollHold { slot: usize, clicks: i32 },
     ScrollStop { slot: usize },
+    /// Keep sending key `usage` down while `slot` is held, like a held keyboard key
+    /// (Windows never repeats keys sent with `SendInput`).
+    KeyRepeat { slot: usize, usage: u8 },
+    KeyRepeatStop { slot: usize },
     /// Move through the enabled profiles: +1 next, -1 previous.
     Profile(i8),
     /// A physical button went down (for the page's "test your button" flash).
@@ -188,7 +192,12 @@ impl Engine {
             Binding::Mouse { button } if (1..=5).contains(&button) => {
                 out.push(Action::Send(vec![Input::Button { button, down: true }]))
             }
-            Binding::Key { modifiers, key } => out.push(Action::Send(key_inputs(modifiers, key, true))),
+            Binding::Key { modifiers, key } => {
+                out.push(Action::Send(key_inputs(modifiers, key, true)));
+                if key != 0 && !(0xE0..=0xE7).contains(&key) {
+                    out.push(Action::KeyRepeat { slot, usage: key });
+                }
+            }
             Binding::Media { usage } => out.push(Action::Send(vec![Input::Media { usage, down: true }])),
             Binding::Special { action: special::SCROLL_LEFT } => out.push(Action::ScrollHold { slot, clicks: -1 }),
             Binding::Special { action: special::SCROLL_RIGHT } => out.push(Action::ScrollHold { slot, clicks: 1 }),
@@ -217,7 +226,10 @@ impl Engine {
             Binding::Mouse { button } if (1..=5).contains(&button) => {
                 out.push(Action::Send(vec![Input::Button { button, down: false }]))
             }
-            Binding::Key { modifiers, key } => out.push(Action::Send(key_inputs(modifiers, key, false))),
+            Binding::Key { modifiers, key } => {
+                out.push(Action::KeyRepeatStop { slot });
+                out.push(Action::Send(key_inputs(modifiers, key, false)));
+            }
             Binding::Media { usage } => out.push(Action::Send(vec![Input::Media { usage, down: false }])),
             Binding::Special { action: special::DPI_SHIFT } => {
                 self.shift_held = false;

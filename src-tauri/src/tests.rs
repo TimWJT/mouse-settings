@@ -315,7 +315,7 @@ fn worker_reconnects_once_when_stale_handle_fails_during_drain() {
         Ok(Box::new(StaleOnSecondJob { first_handle: n == 0, inner: MockMouse::new() }))
     }
 
-    let worker = Worker::spawn(open, None);
+    let worker = Worker::spawn(open, None, None);
     tauri::async_runtime::block_on(async {
         assert_eq!(worker.run_with(|m, _| m.protocol_version()).await.unwrap(), "4.2");
         assert_eq!(OPENS.load(Ordering::SeqCst), 1);

@@ -337,7 +337,21 @@ let busy = false;
 async function exclusive(fn) {
   if (busy) return;
   busy = true;
-  try { return await fn(); } finally { busy = false; }
+  try { return await fn(); } finally { busy = false; runDeferred(); }
+}
+
+/** Mouse events (profile switch, software status) can't be dropped like a double click:
+ *  if a USB action is running, the latest one of each kind runs right after it. */
+const deferred = new Map();
+function exclusiveLatest(key, fn) {
+  if (busy) { deferred.set(key, fn); return; }
+  exclusive(fn);
+}
+function runDeferred() {
+  const next = deferred.entries().next().value;
+  if (!next) return;
+  deferred.delete(next[0]);
+  exclusiveLatest(next[0], next[1]);
 }
 
 /** Saves pending edits, then makes `addr` the active profile and loads it. Returns true if switched. */
@@ -3009,13 +3023,18 @@ listen('software-status', status => {
   const prev = state.software;
   state.software = status;
   if (prev && (prev.enabled !== status.enabled || (prev.armed !== status.armed && status.armed))) {
-    exclusive(async () => {
+    exclusiveLatest('software-status', async () => {
       await settleAutoSave();
       await loadMouse();
     });
   } else {
     render();
   }
+});
+
+// A problem from the tray (the window was just shown for it).
+listen('app-error', payload => {
+  if (payload?.message) showToast(String(payload.message), { err: true });
 });
 
 listen('mouse-button-pressed', payload => {
@@ -3040,8 +3059,10 @@ listen('dpi-changed', payload => {
 
 listen('profile-changed', payload => {
   const addr = payload?.address;
-  if (typeof addr !== 'number' || addr === state.address) return;
-  exclusive(async () => {
+  if (typeof addr !== 'number') return;
+  // Back on the profile already shown: a switch still waiting to run is out of date.
+  if (addr === state.address) { deferred.delete('profile-changed'); return; }
+  exclusiveLatest('profile-changed', async () => {
     // The mouse switched profile: finish saving the last edit to the old one first.
     await settleAutoSave();
     if (addr === state.address) return;
