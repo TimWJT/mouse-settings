@@ -256,14 +256,20 @@ function scheduleAutoSave(toastMsg, undoFn = null) {
   state.saveState = 'saving';
   render();
   clearTimeout(autoSaveTimer);
-  autoSaveTimer = setTimeout(() => flushAutoSave(), 450);
+  autoSaveTimer = setTimeout(() => flushAutoSave(), autoSaveDelay());
+}
+
+/** Software mode saves to a file, so it saves quickly. Onboard mode writes the mouse's
+ *  memory each time, so it waits for a longer pause (fewer writes while dragging). */
+function autoSaveDelay() {
+  return state.software?.enabled ? 450 : 1500;
 }
 
 async function flushAutoSave({ fromSettle = false } = {}) {
   if (state.readOnly) return true;
   if (busy && !fromSettle) {
     clearTimeout(autoSaveTimer);
-    autoSaveTimer = setTimeout(() => flushAutoSave(), 450);
+    autoSaveTimer = setTimeout(() => flushAutoSave(), autoSaveDelay());
     return false;
   }
   if (!state.settings || !state.base) return true;
@@ -1413,11 +1419,10 @@ function render() {
   mount.innerHTML = `
     <div class="titlebar" data-tauri-drag-region>
       <div class="titlebar-brand">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none">
-          <rect x="6" y="2.5" width="12" height="19" rx="6" fill="#f0f1f5"/>
-          <rect x="11" y="6" width="2" height="4.5" rx="1" fill="#17181d"/>
-          <circle cx="17.5" cy="17.5" r="4.5" fill="var(--a)"/>
-          <circle cx="17.5" cy="17.5" r="1.6" fill="#ffffff"/>
+        <svg width="16" height="16" viewBox="0 0 256 256" aria-hidden="true">
+          <!-- Same drawing as the app icon (assets/icon.svg) -->
+          <path d="M128 8L174 12Q205 18 209 56L216 118L227 150L216 192Q203 244 128 248Q53 244 40 192L29 150L40 118L47 56Q51 18 82 12Z" fill="#f3f5f9" stroke="#1c1f27" stroke-width="12" stroke-linejoin="round"/>
+          <rect x="115" y="40" width="26" height="52" rx="11" fill="#1c1f27"/>
         </svg>
         <span>Mouse Settings</span>
       </div>
@@ -2821,7 +2826,8 @@ document.addEventListener('click', async e => {
   }
   if ('winMin' in btn.dataset) { win.minimize(); return; }
   if ('winMax' in btn.dataset) { win.toggleMaximize(); return; }
-  if ('winClose' in btn.dataset) { win.close(); return; }
+  // Save a waiting edit first: in software mode the hidden window is closed soon after.
+  if ('winClose' in btn.dataset) { settleAutoSave().finally(() => win.close()); return; }
   if ('toggleRaw' in btn.dataset) { state.showRaw = !state.showRaw; render(); return; }
   if ('toggleSoftware' in btn.dataset) {
     const next = !state.software.enabled;
@@ -3024,8 +3030,12 @@ listen('software-status', status => {
   state.software = status;
   if (prev && (prev.enabled !== status.enabled || (prev.armed !== status.armed && status.armed))) {
     exclusiveLatest('software-status', async () => {
+      // An edit whose save failed gets one more try before the reload replaces it.
+      if (state.saveState === 'error') await flushAutoSave({ fromSettle: true });
+      const lost = state.settings && state.base && !equal(state.settings, state.base);
       await settleAutoSave();
       await loadMouse();
+      if (lost) showToast("Your last change couldn't be saved, so it was undone.", { err: true });
     });
   } else {
     render();

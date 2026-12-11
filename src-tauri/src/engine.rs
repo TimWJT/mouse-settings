@@ -63,17 +63,6 @@ pub fn modifier_usages(mask: u8) -> Vec<u8> {
     (0..8).filter(|b| mask & (1 << b) != 0).map(|b| 0xE0 + b).collect()
 }
 
-fn key_inputs(modifiers: u8, key: u8, down: bool) -> Vec<Input> {
-    let mut v: Vec<Input> = modifier_usages(modifiers).into_iter().map(|usage| Input::Key { usage, down }).collect();
-    if down {
-        v.push(Input::Key { usage: key, down });
-    } else {
-        v.reverse();
-        v.insert(0, Input::Key { usage: key, down });
-    }
-    v
-}
-
 #[derive(Default)]
 pub struct Engine {
     settings: Option<Settings>,
@@ -88,6 +77,9 @@ pub struct Engine {
     /// What each held slot was bound to when pressed, so its release matches.
     pressed_as: HashMap<usize, Binding>,
     toggled_on: HashSet<usize>,
+    /// How many held key bindings use each modifier (Ctrl, Shift, Alt, Win × left/right),
+    /// so letting go of one binding doesn't release a modifier another still holds.
+    mod_holds: [u8; 8],
 }
 
 impl Engine {
@@ -193,7 +185,7 @@ impl Engine {
                 out.push(Action::Send(vec![Input::Button { button, down: true }]))
             }
             Binding::Key { modifiers, key } => {
-                out.push(Action::Send(key_inputs(modifiers, key, true)));
+                out.push(Action::Send(self.key_down(modifiers, key)));
                 if key != 0 && !(0xE0..=0xE7).contains(&key) {
                     out.push(Action::KeyRepeat { slot, usage: key });
                 }
@@ -228,7 +220,7 @@ impl Engine {
             }
             Binding::Key { modifiers, key } => {
                 out.push(Action::KeyRepeatStop { slot });
-                out.push(Action::Send(key_inputs(modifiers, key, false)));
+                out.push(Action::Send(self.key_up(modifiers, key)));
             }
             Binding::Media { usage } => out.push(Action::Send(vec![Input::Media { usage, down: false }])),
             Binding::Special { action: special::DPI_SHIFT } => {
@@ -246,6 +238,33 @@ impl Engine {
             }
             _ => {}
         }
+    }
+
+    /// Presses `modifiers` (those not already held by another binding), then `key`.
+    fn key_down(&mut self, modifiers: u8, key: u8) -> Vec<Input> {
+        let mut v = Vec::new();
+        for usage in modifier_usages(modifiers) {
+            let n = &mut self.mod_holds[(usage - 0xE0) as usize];
+            if *n == 0 {
+                v.push(Input::Key { usage, down: true });
+            }
+            *n = n.saturating_add(1);
+        }
+        v.push(Input::Key { usage: key, down: true });
+        v
+    }
+
+    /// Lets go of `key`, then of each modifier no other held binding still uses.
+    fn key_up(&mut self, modifiers: u8, key: u8) -> Vec<Input> {
+        let mut v = vec![Input::Key { usage: key, down: false }];
+        for usage in modifier_usages(modifiers).into_iter().rev() {
+            let n = &mut self.mod_holds[(usage - 0xE0) as usize];
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                v.push(Input::Key { usage, down: false });
+            }
+        }
+        v
     }
 
     fn special(&mut self, action: u8, out: &mut Vec<Action>) {
@@ -290,6 +309,7 @@ impl Engine {
         self.gshift_held = false;
         self.pressed_as.clear();
         self.toggled_on.clear();
+        self.mod_holds = [0; 8];
     }
 
     /// `clear_active_state`, and also forgets which buttons are down (after a reconnect).

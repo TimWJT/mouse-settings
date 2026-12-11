@@ -354,12 +354,42 @@ fn open_mouse() -> Result<Box<dyn hidpp::Transport>, Error> {
     hidpp::transport::open_g502()
 }
 
-fn show_window(app: &AppHandle) {
+/// How long the window stays hidden before its web page is closed to free memory
+/// (the page holds ~400 MB; the app alone ~30 MB). Long enough for a last edit to save.
+const FREE_WINDOW_AFTER: Duration = Duration::from_secs(10);
+
+/// The main window, made from its config if it isn't open (it is closed while the app
+/// sits in the tray, and not made at all on a hidden start).
+fn main_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
     if let Some(w) = app.get_webview_window("main") {
+        return Some(w);
+    }
+    let config = app.config().app.windows.iter().find(|w| w.label == "main")?.clone();
+    tauri::WebviewWindowBuilder::from_config(app, &config).ok()?.build().ok()
+}
+
+fn show_window(app: &AppHandle) {
+    if let Some(w) = main_window(app) {
         let _ = w.show();
         let _ = w.unminimize();
         let _ = w.set_focus();
     }
+}
+
+/// Hides the window now and closes it a little later if it's still hidden.
+fn hide_to_tray(window: &tauri::Window) {
+    let _ = window.hide();
+    let app = window.app_handle().clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(FREE_WINDOW_AFTER);
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let Some(w) = handle.get_webview_window("main") else { return };
+            if !w.is_visible().unwrap_or(true) && handle.state::<App>().software_on.load(Ordering::SeqCst) {
+                let _ = w.destroy();
+            }
+        });
+    });
 }
 
 fn build_tray(app: &tauri::App, software_on: bool) -> tauri::Result<()> {
@@ -469,11 +499,10 @@ fn main() {
             };
             app.manage(state);
             build_tray(app, on)?;
-            // Started by "Start with Windows": stay in the tray (software mode keeps running).
-            if on && autostart::started_hidden() {
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.hide();
-                }
+            // Started by "Start with Windows": stay in the tray without making the window
+            // (software mode keeps running). Otherwise open it.
+            if !(on && autostart::started_hidden()) {
+                show_window(app.handle());
             }
             Ok(())
         })
@@ -482,7 +511,7 @@ fn main() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if window.state::<App>().software_on.load(Ordering::SeqCst) {
                     api.prevent_close();
-                    let _ = window.hide();
+                    hide_to_tray(window);
                 }
             }
         })
@@ -510,6 +539,13 @@ fn main() {
         .expect("failed to start Mouse Settings");
 
     app.run(|app, event| {
+        // The window was closed to free memory: in software mode the app keeps running in
+        // the tray (Quit asks with an exit code, which is let through).
+        if let RunEvent::ExitRequested { api, code: None, .. } = &event {
+            if app.state::<App>().software_on.load(Ordering::SeqCst) {
+                api.prevent_exit();
+            }
+        }
         if let RunEvent::Exit = event {
             // Give the mouse back to its onboard profiles before the process ends.
             let state = app.state::<App>();

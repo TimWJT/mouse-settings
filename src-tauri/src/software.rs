@@ -42,6 +42,9 @@ const SCROLL_EVERY: Duration = Duration::from_millis(60);
 /// Key binding held: first repeat after this, then every `KEY_EVERY` (Windows' defaults).
 const KEY_DELAY: Duration = Duration::from_millis(500);
 const KEY_EVERY: Duration = Duration::from_millis(33);
+/// Software mode saves make a restore point at most this often per profile (edits come
+/// every half second while you drag a slider).
+const RESTORE_POINT_EVERY: Duration = Duration::from_secs(5 * 60);
 /// How often to check the mouse is still in host mode.
 const MODE_CHECK: Duration = Duration::from_secs(3);
 
@@ -160,6 +163,8 @@ pub struct Soft {
     /// A held key binding: (slot, key usage, next repeat). Only the latest one repeats,
     /// like a keyboard.
     repeating: Option<(usize, u8, Instant)>,
+    /// When each profile last got a restore point.
+    restore_points: BTreeMap<u16, Instant>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -197,6 +202,7 @@ impl Soft {
             gave_up: false,
             scrolling: None,
             repeating: None,
+            restore_points: BTreeMap::new(),
         };
         soft.engine.set_macros(&soft.store.macros);
         if let Some(s) = soft.active_settings() {
@@ -600,7 +606,12 @@ impl Soft {
         }
         let new = current.with_settings(wanted)?;
         let changed = new.diff(&current).len();
+        let mut backup_file = None;
         if changed > 0 {
+            if self.restore_points.get(&address).map_or(true, |t| t.elapsed() >= RESTORE_POINT_EVERY) {
+                backup_file = Some(backup::save(&self.backups, address, &current)?);
+                self.restore_points.insert(address, Instant::now());
+            }
             self.images.insert(address, new);
             self.persist()?;
             if address == self.store.active {
@@ -616,7 +627,7 @@ impl Soft {
                 self.engine.set_settings(now, false);
             }
         }
-        Ok(WriteReport { backup_file: None, bytes_changed: changed, reloaded: address == self.store.active })
+        Ok(WriteReport { backup_file, bytes_changed: changed, reloaded: address == self.store.active })
     }
 
     /// Puts a profile backup file's settings into the app's profile `address`.

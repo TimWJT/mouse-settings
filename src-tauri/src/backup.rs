@@ -54,11 +54,40 @@ pub fn save_macro_sector(dir: &Path, sector: u16, bytes: &[u8]) -> Result<String
     save_bytes(dir, "macro", sector, bytes)
 }
 
+/// Backups kept per profile (or macro sector); older ones are deleted after each new one.
+pub const KEEP: usize = 30;
+
+/// The backups of `prefix`-`address`: (time stamp, path).
+fn backups_of(dir: &Path, prefix: &str, address: u16) -> Vec<(u64, PathBuf)> {
+    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
+    entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let (a, secs) = parse_prefixed(&e.file_name().to_string_lossy(), &format!("{prefix}-"))?;
+            (a == address).then(|| (secs, e.path()))
+        })
+        .collect()
+}
+
+/// Deletes all but the newest `KEEP` backups of `prefix`-`address`.
+fn prune(dir: &Path, prefix: &str, address: u16) {
+    let mut mine = backups_of(dir, prefix, address);
+    if mine.len() <= KEEP {
+        return;
+    }
+    mine.sort_by_key(|(secs, _)| std::cmp::Reverse(*secs));
+    for (_, path) in mine.into_iter().skip(KEEP) {
+        let _ = fs::remove_file(path);
+    }
+}
+
 fn save_bytes(dir: &Path, prefix: &str, address: u16, bytes: &[u8]) -> Result<String, Error> {
     fs::create_dir_all(dir).map_err(|e| Error::Refused(format!("couldn't create the backup folder ({e})")))?;
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    // Two saves in the same second get distinct names; create_new avoids TOCTOU races.
-    let mut stamp = secs;
+    // Always newer than every backup already there (several saves in one second, or a clock
+    // set back), so pruning never takes the one just made. create_new avoids TOCTOU races.
+    let newest = backups_of(dir, prefix, address).into_iter().map(|(s, _)| s).max();
+    let mut stamp = newest.map_or(secs, |n| secs.max(n + 1));
     let mut path: PathBuf;
     let mut file = loop {
         path = dir.join(format!("{prefix}-{address}-{stamp}.bin"));
@@ -74,6 +103,7 @@ fn save_bytes(dir: &Path, prefix: &str, address: u16, bytes: &[u8]) -> Result<St
         let _ = fs::remove_file(&path);
         return Err(Error::Refused(format!("couldn't save a backup first ({e})")));
     }
+    prune(dir, prefix, address);
     Ok(path.file_name().unwrap().to_string_lossy().into_owned())
 }
 
@@ -157,6 +187,20 @@ mod tests {
         let m = save_macro_sector(&dir, 6, &[0xFF; 256]).unwrap();
         assert!(m.starts_with("macro-6-"), "{m}");
         assert_eq!(list(&dir).len(), 2, "macro backups aren't listed as profile backups");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_the_newest_backups_are_kept() {
+        let dir = std::env::temp_dir().join(format!("g502-backup-prune-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let files: Vec<String> = (0..KEEP + 5).map(|_| save(&dir, 2, &sample()).unwrap()).collect();
+        save(&dir, 3, &sample()).unwrap();
+        let left = list(&dir);
+        assert_eq!(left.iter().filter(|e| e.address == 2).count(), KEEP);
+        assert_eq!(left.iter().filter(|e| e.address == 3).count(), 1, "other profiles untouched");
+        assert!(left.iter().any(|e| &e.file == files.last().unwrap()), "newest kept");
+        assert!(!left.iter().any(|e| e.file == files[0]), "oldest deleted");
         let _ = fs::remove_dir_all(&dir);
     }
 

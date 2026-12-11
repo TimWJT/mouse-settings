@@ -16,6 +16,7 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "Mouse Settings",
         "width": 1100,
         "height": 820,

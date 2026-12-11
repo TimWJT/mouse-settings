@@ -418,6 +418,23 @@ fn held_key_bindings_repeat_and_stop_on_release() {
 }
 
 #[test]
+fn two_bindings_sharing_ctrl_keep_it_held_until_both_are_released() {
+    let mut e = Engine::default();
+    let mut s = sample().settings();
+    s.buttons[5] = Binding::Key { modifiers: 1, key: 0x06 }; // Ctrl+C
+    s.buttons[6] = Binding::Key { modifiers: 1, key: 0x19 }; // Ctrl+V
+    e.set_settings(s, true);
+    let ctrl = |down| Input::Key { usage: 0xE0, down };
+    let sent = |acts: Vec<Action>| -> Vec<Input> {
+        acts.into_iter().filter_map(|a| if let Action::Send(i) = a { Some(i) } else { None }).flatten().collect()
+    };
+    assert!(sent(e.on_buttons(1 << 5)).contains(&ctrl(true)));
+    assert!(!sent(e.on_buttons(1 << 5 | 1 << 6)).contains(&ctrl(true)), "already down");
+    assert!(!sent(e.on_buttons(1 << 5)).contains(&ctrl(false)), "G7 still holds Ctrl");
+    assert!(sent(e.on_buttons(0)).contains(&ctrl(false)), "last one lets go");
+}
+
+#[test]
 fn a_settings_file_that_cant_be_read_is_an_error_not_defaults() {
     // A folder where the file should be: reading fails with something other than "not found".
     let dir = temp_dir();
