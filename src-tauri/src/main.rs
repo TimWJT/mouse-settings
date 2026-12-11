@@ -24,6 +24,7 @@ mod macros;
 #[cfg(test)]
 mod mock;
 mod profile;
+mod session_end;
 mod software;
 #[cfg(test)]
 mod perf_tests;
@@ -500,6 +501,12 @@ fn main() {
                 software_on: Arc::new(AtomicBool::new(on)),
             };
             app.manage(state);
+            // Signing out or shutting down skips the normal exit: hand the mouse back then too.
+            let ending = app.handle().clone();
+            session_end::on_session_end(move || {
+                let state = ending.state::<App>();
+                let _ = state.worker.session_blocking(Duration::from_secs(3), |s| s.stop_software());
+            });
             build_tray(app, on)?;
             // Started by "Start with Windows": stay in the tray without making the window
             // (software mode keeps running). Otherwise open it.
