@@ -26,6 +26,8 @@ mod mock;
 mod profile;
 mod software;
 #[cfg(test)]
+mod perf_tests;
+#[cfg(test)]
 mod software_tests;
 #[cfg(test)]
 mod tests;

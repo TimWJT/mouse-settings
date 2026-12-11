@@ -179,6 +179,10 @@ const state = {
 let audioCtx = null;
 let lastHoverSfx = 0;
 let lastTickSfx = 0;
+// A running AudioContext renders silence non-stop (constant CPU while the window is open),
+// so it's paused once the sounds have been quiet for a moment and resumed for the next one.
+const AUDIO_IDLE_MS = 2000;
+let audioIdleTimer = null;
 function getAudio() {
   if (!state.soundOn) return null;
   if (!audioCtx) {
@@ -187,11 +191,20 @@ function getAudio() {
     audioCtx = new AC();
   }
   if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+  clearTimeout(audioIdleTimer);
+  audioIdleTimer = setTimeout(() => {
+    if (audioCtx && audioCtx.state === 'running') audioCtx.suspend().catch(() => {});
+  }, AUDIO_IDLE_MS);
   return audioCtx;
 }
-function playTone(f1, f2, dur, vol, delay = 0) {
+function playTone(f1, f2, dur, vol, delay = 0, retried = false) {
   const ctx = getAudio();
-  if (!ctx || ctx.state !== 'running') return;
+  if (!ctx) return;
+  if (ctx.state !== 'running') {
+    // Just resumed from its pause: play once it's running again.
+    if (!retried) ctx.resume().then(() => playTone(f1, f2, dur, vol, delay, true)).catch(() => {});
+    return;
+  }
   const t0 = ctx.currentTime + delay;
   const osc = ctx.createOscillator();
   const gain = ctx.createGain();

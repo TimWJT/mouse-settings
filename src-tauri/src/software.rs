@@ -330,11 +330,14 @@ impl Soft {
             self.orig_map = Some(if read.contains(&0) { (1..=count).collect() } else { read });
         }
         m.start_spy()?;
-        // Lighting is optional: a failure here leaves the LEDs as they were.
-        match m.led_effects() {
-            Ok(l) => self.leds = l,
-            Err(e) if e.drops_connection() => return Err(e),
-            Err(e) => self.last_error = Some(format!("Lighting can't be changed live: {e}")),
+        // Lighting is optional: a failure here leaves the LEDs as they were. The effect list
+        // is fixed in the mouse, so it's read once (11 requests) rather than on every re-arm.
+        if self.leds.is_empty() {
+            match m.led_effects() {
+                Ok(l) => self.leds = l,
+                Err(e) if e.drops_connection() => return Err(e),
+                Err(e) => self.last_error = Some(format!("Lighting can't be changed live: {e}")),
+            }
         }
         if let Err(e) = m.led_software_control(true) {
             if e.drops_connection() {
@@ -471,6 +474,19 @@ impl Soft {
             self.armed = false;
             self.emit_status();
         }
+    }
+
+    /// Time until `tick` has timed work to do: a held button's next repeat or scroll, or
+    /// the next host-mode check.
+    pub fn until_next_timer(&self) -> Duration {
+        let mut next = self.last_mode_check + MODE_CHECK;
+        if let Some((.., at)) = self.scrolling {
+            next = next.min(at);
+        }
+        if let Some((.., at)) = self.repeating {
+            next = next.min(at);
+        }
+        next.saturating_duration_since(Instant::now())
     }
 
     /// Handles button events for up to `timeout_ms`, and checks the mouse is still in host

@@ -19,7 +19,8 @@ pub type Opener = fn() -> Result<Box<dyn Transport>, Error>;
 type Job = Box<dyn FnOnce(&mut Session) + Send>;
 type Connected = Mouse<Box<dyn Transport>>;
 
-/// How long one wait for button events lasts while armed; also the most a job waits.
+/// How long one wait for button events lasts while armed, for a connection that can't
+/// wake the worker (it then polls); also the most a job waits then.
 const EVENT_POLL_MS: i32 = 4;
 /// Idle wait while software mode waits for the mouse to be plugged in.
 const IDLE_WAIT: Duration = Duration::from_millis(500);
@@ -32,27 +33,42 @@ pub struct Session {
     /// Why software mode isn't on when it should be (its settings file couldn't be read).
     /// Shown as its status until software mode is switched again.
     pub note: Option<String>,
+    /// Sends the worker an empty job, to wake it when the mouse sends something.
+    wake: mpsc::Sender<Job>,
+    /// The connection wakes the worker itself, so it needn't poll.
+    wakes: bool,
+    /// Set when the app drops the `Worker`: end the loop.
+    stop: bool,
 }
 
 impl Session {
     /// Returns the connected mouse, connecting first if needed.
     pub fn mouse(&mut self) -> Result<&mut Mouse<Box<dyn Transport>>, Error> {
-        if self.mouse.is_none() {
-            self.mouse = Some(Mouse::new((self.open)()?));
-        }
+        self.connect()?;
         Ok(self.mouse.as_mut().unwrap())
     }
 
     /// The connected mouse (connecting if needed) and software mode, borrowed together.
     pub fn parts(&mut self) -> Result<(&mut Connected, Option<&mut Soft>), Error> {
-        if self.mouse.is_none() {
-            self.mouse = Some(Mouse::new((self.open)()?));
-        }
+        self.connect()?;
         Ok((self.mouse.as_mut().unwrap(), self.soft.as_mut()))
+    }
+
+    fn connect(&mut self) -> Result<(), Error> {
+        if self.mouse.is_none() {
+            let mut m = Mouse::new((self.open)()?);
+            let tx = self.wake.clone();
+            self.wakes = m.hidpp.set_waker(Box::new(move || {
+                let _ = tx.send(Box::new(|_: &mut Session| {}));
+            }));
+            self.mouse = Some(m);
+        }
+        Ok(())
     }
 
     pub fn disconnect(&mut self) {
         self.mouse = None;
+        self.wakes = false;
         if let Some(soft) = self.soft.as_mut() {
             soft.lost();
         }
@@ -81,6 +97,7 @@ impl Session {
                     result = Ok(());
                 }
                 self.mouse = Some(m);
+                self.wakes = false;
             }
         }
         result
@@ -89,6 +106,8 @@ impl Session {
     fn wait(&self) -> Option<Duration> {
         match &self.soft {
             None => None,
+            // Woken by the mouse: sleep until a held button's repeat or the next check.
+            Some(s) if s.armed && self.mouse.is_some() && self.wakes => Some(s.until_next_timer()),
             Some(s) if s.armed && self.mouse.is_some() => Some(Duration::ZERO),
             Some(_) => Some(IDLE_WAIT),
         }
@@ -136,7 +155,8 @@ impl Session {
             return;
         }
         let m = self.mouse.as_mut().expect("checked above");
-        if let Err(e) = soft.tick(m, EVENT_POLL_MS) {
+        let poll = if self.wakes { 0 } else { EVENT_POLL_MS };
+        if let Err(e) = soft.tick(m, poll) {
             soft.fail(&e);
             if e.drops_connection() {
                 self.disconnect();
@@ -174,13 +194,22 @@ pub struct Worker {
     jobs: mpsc::Sender<Job>,
 }
 
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // The connection holds a sender too (to wake the worker), so the channel stays
+        // open: ask the loop to end instead.
+        let _ = self.jobs.send(Box::new(|s: &mut Session| s.stop = true));
+    }
+}
+
 impl Worker {
     pub fn spawn(open: Opener, soft: Option<Soft>, note: Option<String>) -> Worker {
         let (jobs, inbox) = mpsc::channel::<Job>();
+        let wake = jobs.clone();
         thread::Builder::new()
             .name("g502-usb".into())
             .spawn(move || {
-                let mut session = Session { open, mouse: None, soft, note };
+                let mut session = Session { open, mouse: None, soft, note, wake, wakes: false, stop: false };
                 // Arm straight away, so the page's first questions see software mode.
                 if catch_unwind(AssertUnwindSafe(|| session.tick())).is_err() {
                     session.disconnect();
@@ -202,6 +231,9 @@ impl Worker {
                         if catch_unwind(AssertUnwindSafe(|| job(&mut session))).is_err() {
                             session.disconnect();
                         }
+                    }
+                    if session.stop {
+                        break;
                     }
                     if catch_unwind(AssertUnwindSafe(|| session.tick())).is_err() {
                         session.disconnect();

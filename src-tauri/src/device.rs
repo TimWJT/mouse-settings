@@ -73,6 +73,18 @@ pub struct MouseInfo {
 
 pub struct Mouse<T: Transport> {
     pub hidpp: Hidpp<T>,
+    /// Facts that can't change while connected (a new connection makes a new `Mouse`),
+    /// read once instead of on every Refresh.
+    fixed: Fixed,
+}
+
+#[derive(Default)]
+struct Fixed {
+    protocol: Option<String>,
+    name: Option<String>,
+    firmware: Option<Option<String>>,
+    /// The onboard-profiles getDescription reply.
+    description: Option<crate::hidpp::Params>,
 }
 
 /// Parses the sector-0 directory: 4-byte entries `[addr_hi, addr_lo, enabled, _]` up to `FF FF`.
@@ -88,12 +100,61 @@ pub fn parse_directory(bytes: &[u8]) -> Vec<Slot> {
 
 impl<T: Transport> Mouse<T> {
     pub fn new(transport: T) -> Self {
-        Mouse { hidpp: Hidpp::new(transport) }
+        Mouse { hidpp: Hidpp::new(transport), fixed: Fixed::default() }
     }
 
     pub fn protocol_version(&mut self) -> Result<String, Error> {
+        if let Some(p) = &self.fixed.protocol {
+            return Ok(p.clone());
+        }
         let r = self.hidpp.call(FEATURE_ROOT, 1, &[0, 0, 0x5A])?;
-        Ok(format!("{}.{}", r[0], r[1]))
+        let p = format!("{}.{}", r[0], r[1]);
+        self.fixed.protocol = Some(p.clone());
+        Ok(p)
+    }
+
+    /// The getDescription reply (read once per connection).
+    fn description_reply(&mut self) -> Result<crate::hidpp::Params, Error> {
+        if let Some(r) = self.fixed.description {
+            return Ok(r);
+        }
+        let r = self.hidpp.call(FEATURE_ONBOARD, 0, &[])?;
+        self.fixed.description = Some(r);
+        Ok(r)
+    }
+
+    fn cached_name(&mut self) -> String {
+        if self.fixed.name.is_none() {
+            self.fixed.name = self.name().ok();
+        }
+        self.fixed.name.clone().unwrap_or_else(|| "G502 HERO".into())
+    }
+
+    fn cached_firmware(&mut self) -> Option<String> {
+        if self.fixed.firmware.is_none() {
+            self.fixed.firmware = Some(self.firmware().ok());
+        }
+        self.fixed.firmware.clone().flatten()
+    }
+
+    /// The profile directory's entries, reading only up to the end-of-list marker (2 or 3
+    /// reads instead of 16). No checksum check: only for showing, never before a write.
+    fn quick_directory(&mut self) -> Result<Vec<Slot>, Error> {
+        let mut bytes = Vec::with_capacity(PROFILE_LEN);
+        while bytes.len() < PROFILE_LEN {
+            let [o_hi, o_lo] = (bytes.len() as u16).to_be_bytes();
+            let chunk = self.hidpp.call(FEATURE_ONBOARD, 5, &[0, 0, o_hi, o_lo])?;
+            bytes.extend_from_slice(&chunk);
+            let ended = bytes.chunks_exact(4).any(|e| e[0] == 0xFF && e[1] == 0xFF);
+            if ended {
+                break;
+            }
+        }
+        if bytes.len() < PROFILE_LEN {
+            // parse_directory drops the last 2 bytes (the checksum); keep every entry read.
+            bytes.extend_from_slice(&[0xFF, 0xFF]);
+        }
+        Ok(parse_directory(&bytes))
     }
 
     pub fn name(&mut self) -> Result<String, Error> {
@@ -122,7 +183,7 @@ impl<T: Transport> Mouse<T> {
     }
 
     pub fn description(&mut self) -> Result<Description, Error> {
-        let r = self.hidpp.call(FEATURE_ONBOARD, 0, &[])?;
+        let r = self.description_reply()?;
         Ok(Description {
             profile_count: r[3],
             button_count: r[5],
@@ -193,13 +254,17 @@ impl<T: Transport> Mouse<T> {
         // Protocol first: it's the cheapest proof the connection works.
         let protocol = self.protocol_version()?;
         let description = self.description()?;
-        let directory = self.read_sector(DIRECTORY_SECTOR, description.sector_size as usize)?;
+        let slots = if description.sector_size as usize == PROFILE_LEN {
+            self.quick_directory()?
+        } else {
+            parse_directory(&self.read_sector(DIRECTORY_SECTOR, description.sector_size as usize)?)
+        };
         Ok(MouseInfo {
-            name: self.name().unwrap_or_else(|_| "G502 HERO".into()),
-            firmware: self.firmware().ok(),
+            name: self.cached_name(),
+            firmware: self.cached_firmware(),
             protocol,
             mode: self.mode()?,
-            slots: parse_directory(&directory),
+            slots,
             current_profile: self.current_profile()?,
             description,
         })
@@ -351,18 +416,25 @@ impl<T: Transport> Mouse<T> {
 
     /// The `getDescription` macro format byte.
     pub fn macro_format(&mut self) -> Result<u8, Error> {
-        Ok(self.hidpp.call(FEATURE_ONBOARD, 0, &[])?[2])
+        Ok(self.description_reply()?[2])
     }
 
     /// Sectors this app may keep macros in: above the profile slots, below the factory
     /// area, and not listed in the profile directory.
     fn macro_sectors(&mut self) -> Result<Vec<u16>, Error> {
+        self.macro_sectors_from(true)
+    }
+
+    /// `checked`: verify the directory's checksum (before any write). Listing skips it and
+    /// reads only the directory's entries.
+    fn macro_sectors_from(&mut self, checked: bool) -> Result<Vec<u16>, Error> {
         let description = self.checked_description()?;
         let format = self.macro_format()?;
         if format != MACRO_FORMAT {
             return Err(Error::Refused(format!("the mouse uses macro format {format:#04X}, which this app doesn't know")));
         }
-        let listed: Vec<u16> = self.checked_directory()?.iter().map(|s| s.address).collect();
+        let slots = if checked { self.checked_directory()? } else { self.quick_directory()? };
+        let listed: Vec<u16> = slots.iter().map(|s| s.address).collect();
         let first = description.profile_count as u16 + 1;
         let end = (description.sector_count as u16).min(ROM_BASE);
         Ok((first..end).filter(|s| !listed.contains(s)).collect())
@@ -371,6 +443,26 @@ impl<T: Transport> Mouse<T> {
     /// Reads and classifies a macro sector. `None` if the mouse won't read that sector.
     fn read_macro_sector(&mut self, sector: u16) -> Result<Option<SectorKind>, Error> {
         Ok(self.read_macro_bytes(sector)?.map(|b| macros::classify(sector, &b)))
+    }
+
+    /// True if `sector` begins with this app's macro header (false if it can't be read).
+    fn starts_with_magic(&mut self, sector: u16) -> Result<bool, Error> {
+        let [s_hi, s_lo] = sector.to_be_bytes();
+        match self.hidpp.call(FEATURE_ONBOARD, 5, &[s_hi, s_lo, 0, 0]) {
+            Ok(chunk) => Ok(chunk[..4] == macros::MAGIC),
+            Err(Error::Device { code: 0x02 | 0x03, .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// True if the first 16 bytes of `sector` are all `0xFF` (it may be empty).
+    fn starts_empty(&mut self, sector: u16) -> Result<bool, Error> {
+        let [s_hi, s_lo] = sector.to_be_bytes();
+        match self.hidpp.call(FEATURE_ONBOARD, 5, &[s_hi, s_lo, 0, 0]) {
+            Ok(chunk) => Ok(chunk.iter().all(|&b| b == 0xFF)),
+            Err(Error::Device { code: 0x02 | 0x03, .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     fn read_macro_bytes(&mut self, sector: u16) -> Result<Option<Vec<u8>>, Error> {
@@ -385,7 +477,12 @@ impl<T: Transport> Mouse<T> {
     /// Every macro this app saved on the mouse, by sector.
     pub fn list_macros(&mut self) -> Result<Vec<Macro>, Error> {
         let mut out = Vec::new();
-        for sector in self.macro_sectors()? {
+        for sector in self.macro_sectors_from(false)? {
+            // One read of the first 16 bytes rules out every sector without this app's
+            // header; only ours are read whole.
+            if !self.starts_with_magic(sector)? {
+                continue;
+            }
             if let Some(SectorKind::Ours(m)) = self.read_macro_sector(sector)? {
                 out.push(m);
             }
@@ -435,6 +532,10 @@ impl<T: Transport> Mouse<T> {
             None => {
                 let mut free = None;
                 for s in sectors {
+                    // Skip sectors already in use with one read; confirm a free one whole.
+                    if !self.starts_empty(s)? {
+                        continue;
+                    }
                     if let Some(b) = self.read_macro_bytes(s)? {
                         if macros::classify(s, &b) == SectorKind::Empty {
                             free = Some((s, b));
@@ -550,7 +651,7 @@ impl<T: Transport> Mouse<T> {
     /// only it is read.
     fn reload_if_current_uses(&mut self, sector: u16) {
         let Ok(current) = self.current_profile() else { return };
-        let Ok(slots) = self.checked_directory() else { return };
+        let Ok(slots) = self.quick_directory() else { return };
         if !slots.iter().any(|s| s.address == current && s.writable && s.enabled) {
             return;
         }

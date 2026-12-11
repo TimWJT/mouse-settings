@@ -9,7 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::error::Error;
-pub use transport::{Report, Transport, REPORT_LEN};
+pub use transport::{Report, Transport, Waker, REPORT_LEN};
 
 pub const REPORT_ID_SHORT: u8 = 0x10;
 pub const REPORT_ID_LONG: u8 = 0x11;
@@ -86,6 +86,11 @@ impl<T: Transport> Hidpp<T> {
             Some(r) if is_notification(&r) => Ok(Some(r)),
             _ => Ok(None),
         }
+    }
+
+    /// See `Transport::set_waker`.
+    pub fn set_waker(&mut self, waker: Waker) -> bool {
+        self.transport.set_waker(waker)
     }
 
     /// The feature index already looked up for `feature`, if any (no I/O).
