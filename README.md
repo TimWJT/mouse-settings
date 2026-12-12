@@ -7,7 +7,7 @@ It has two modes:
 - **Software mode** (Windows, on by default): like Logitech G Hub, the app controls the mouse while it runs. Changes apply straight away and never write to the mouse's memory. Keys, macros, DPI and profile buttons are run by the app; left, right, middle, back and forward stay on the mouse. Closing the window keeps it running in the tray; **Quit** in the tray menu gives the mouse back to its own settings.
 - **Onboard mode** (software mode off, and always on Mac and Linux): the app edits the profiles stored on the mouse itself, so they work on any PC without software.
 
-No account, no network access.
+No account. The only network use is a check for a new version on GitHub, once a day and from **Check for updates** in the tray menu (Windows). A new version is offered once; updates are only installed if their signature matches the key built into the app.
 
 Unofficial: not made by, affiliated with or endorsed by Logitech. Source: https://github.com/TimWJT/mouse-settings.
 
@@ -71,6 +71,14 @@ npm run test:rust
 ```
 
 The Rust tests run every operation against a simulated mouse that parses the real HID++ byte layout and rejects wrong layouts, so a framing mistake fails a test rather than touching hardware.
+
+## Updates
+
+Windows copies installed with the setup file check GitHub once a day (and from **Check for updates** in the tray). A new version is offered once in a Yes/No box; afterwards the tray item reads **Install update x.y.z**. Installing hands the mouse back, runs the new setup file with a progress bar, and the app reopens by itself.
+
+An update is only run if `<setup file>.sig` matches `assets/update-key.pub`. The release workflow makes the `.sig` with `tools/sign-release.ps1` and the `UPDATE_SIGNING_KEY` repository secret, the private half from `tools/make-signing-key.ps1` (run once; a new key stops installed copies from updating).
+
+`cargo test real_github -- --ignored` checks the real GitHub answer.
 
 ## Where the protocol details come from
 

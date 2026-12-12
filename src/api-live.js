@@ -30,5 +30,9 @@ export function makeLiveApi(invoke) {
     autostartStatus: () => invoke('autostart_status'),
     /** Turns "Start with Windows" on/off; returns the new state. */
     setAutostart: enabled => invoke('set_autostart', { enabled }),
+    /** Windows: asks GitHub for a newer version. `{ current, latest, available }`. */
+    checkForUpdate: () => invoke('check_for_update'),
+    /** Installs the version the last check found (the app closes and reopens). Rejects with the reason if it can't. */
+    installUpdate: () => invoke('install_update'),
   };
 }

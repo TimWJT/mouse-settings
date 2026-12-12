@@ -191,6 +191,12 @@ const preview = {
   async setAutostart() {
     throw new Error('Start with Windows needs the desktop app.');
   },
+  async checkForUpdate() {
+    return { current: 'preview', latest: 'preview', available: false };
+  },
+  async installUpdate() {
+    throw new Error('Updates need the desktop app.');
+  },
   async restoreMacroBackup(file) {
     const b = macroBackups.find(x => x.file === file);
     if (!b) throw new Error(`${file} isn't a macro backup`);

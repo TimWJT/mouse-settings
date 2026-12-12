@@ -39,7 +39,7 @@
       "icons/icon.ico"
     ],
     "shortDescription": "Offline settings app for gaming mice",
-    "longDescription": "Settings for the G502 HERO (DPI, polling rate, buttons, macros, lighting) over USB. On Windows it runs the mouse live from the tray, like G Hub; it can also edit the onboard profiles. No account, no network.",
+    "longDescription": "Settings for the G502 HERO (DPI, polling rate, buttons, macros, lighting) over USB. On Windows it runs the mouse live from the tray, like G Hub; it can also edit the onboard profiles. No account; the only network use is checking GitHub for updates.",
     "category": "Utility",
     "copyright": "© 2026 Tim Wang",
     "licenseFile": "../LICENSE",

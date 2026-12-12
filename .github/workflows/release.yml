@@ -7,7 +7,9 @@ name: release
 #
 # No standalone HTML download: without the desktop app the page can only show a
 # built-in sample profile, so it isn't useful on its own.
-# No updater either, so no TAURI_SIGNING_PRIVATE_KEY secret is needed.
+# In-app updates (Windows, src-tauri/src/update.rs) only run an installer whose .sig matches
+# assets/update-key.pub; the Windows job signs it with the UPDATE_SIGNING_KEY secret
+# (tools/make-signing-key.ps1 made the key). Not Tauri's updater: no TAURI_SIGNING_PRIVATE_KEY.
 
 on:
   push:
@@ -125,3 +127,14 @@ jobs:
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
+
+      - name: Sign the Windows installer for in-app updates
+        if: startsWith(github.ref, 'refs/tags/') && matrix.platform == 'windows-latest'
+        shell: pwsh
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tools/sign-release.ps1 src-tauri/target/release/bundle/nsis
+          $sig = @(Get-ChildItem src-tauri/target/release/bundle/nsis/*.sig)
+          foreach ($f in $sig) { gh release upload '${{ github.ref_name }}' $f.FullName --clobber }

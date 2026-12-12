@@ -8,7 +8,8 @@
 //! **Onboard mode** (software mode off, and other systems): it edits the mouse's onboard
 //! profiles over HID++ 2.0. Every save starts from the bytes on the mouse, changes only
 //! what the user changed, backs the old profile up first, and reads the result back.
-//! No network either way.
+//! The only network use is checking GitHub for a new version (once a day, or from the
+//! tray), see `update.rs`.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -26,6 +27,7 @@ mod mock;
 mod profile;
 mod session_end;
 mod software;
+mod update;
 #[cfg(test)]
 mod perf_tests;
 #[cfg(test)]
@@ -36,7 +38,7 @@ mod worker;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -59,6 +61,12 @@ struct App {
     emit: Emit,
     /// Mirrors whether software mode is on, for the window and tray handlers.
     software_on: Arc<AtomicBool>,
+    /// `update.json`: when GitHub was last checked, and which version was offered.
+    update_file: PathBuf,
+    /// A newer version found on GitHub, until it's installed.
+    update_ready: Mutex<Option<String>>,
+    /// A check or install is running (the tray item ignores clicks meanwhile).
+    update_busy: AtomicBool,
 }
 
 impl App {
@@ -181,6 +189,25 @@ fn autostart_status() -> bool {
 fn set_autostart(enabled: bool) -> Result<bool, String> {
     autostart::set(enabled)?;
     Ok(autostart::enabled())
+}
+
+/// Checks GitHub for a newer version (the tray item and the update prompt follow it).
+#[tauri::command]
+async fn check_for_update(app: AppHandle) -> Result<UpdateInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || check_update(&app)).await.map_err(|e| e.to_string())?
+}
+
+/// Downloads the version found by the last check, checks its signature, hands the mouse
+/// back and runs the installer, which restarts the app. Returns only if that failed.
+#[tauri::command]
+async fn install_update(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let version = app.state::<App>().update_ready.lock().unwrap().clone();
+        let version = version.ok_or("No update to install. Check for updates first.")?;
+        install_update_now(&app, &version)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -395,11 +422,22 @@ fn hide_to_tray(window: &tauri::Window) {
     });
 }
 
+/// The tray menu. The update item reads "Install update 2.3.1" once one is found.
+fn tray_menu<M: Manager<tauri::Wry>>(m: &M, software_on: bool) -> tauri::Result<Menu<tauri::Wry>> {
+    let ready = m.state::<App>().update_ready.lock().unwrap().clone();
+    let update_label = match ready {
+        Some(v) => format!("Install update {v}"),
+        None => "Check for updates".to_string(),
+    };
+    let open = MenuItem::with_id(m, "open", "Open Mouse Settings", true, None::<&str>)?;
+    let soft = CheckMenuItem::with_id(m, "software", "Software mode", cfg!(windows), software_on, None::<&str>)?;
+    let update = MenuItem::with_id(m, "update", update_label, cfg!(windows), None::<&str>)?;
+    let quit = MenuItem::with_id(m, "quit", "Quit (mouse goes back to its own profiles)", true, None::<&str>)?;
+    Menu::with_items(m, &[&open, &soft, &update, &quit])
+}
+
 fn build_tray(app: &tauri::App, software_on: bool) -> tauri::Result<()> {
-    let open = MenuItem::with_id(app, "open", "Open Mouse Settings", true, None::<&str>)?;
-    let soft = CheckMenuItem::with_id(app, "software", "Software mode", cfg!(windows), software_on, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit (mouse goes back to its own profiles)", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &soft, &quit])?;
+    let menu = tray_menu(app, software_on)?;
     let mut tray = TrayIconBuilder::with_id("main")
         .tooltip("Mouse Settings")
         .menu(&menu)
@@ -411,6 +449,10 @@ fn build_tray(app: &tauri::App, software_on: bool) -> tauri::Result<()> {
                 // Off the UI thread: switching can wait on the mouse for a while.
                 let app = app.clone();
                 std::thread::spawn(move || toggle_from_tray(&app));
+            }
+            "update" => {
+                let app = app.clone();
+                std::thread::spawn(move || update_from_tray(&app));
             }
             _ => {}
         })
@@ -464,11 +506,139 @@ fn toggle_from_tray(app: &AppHandle) {
 /// refused change must flip it back).
 fn soft_item_sync(app: &AppHandle, on: bool) -> tauri::Result<()> {
     if let Some(tray) = app.tray_by_id("main") {
-        let open = MenuItem::with_id(app, "open", "Open Mouse Settings", true, None::<&str>)?;
-        let soft = CheckMenuItem::with_id(app, "software", "Software mode", cfg!(windows), on, None::<&str>)?;
-        let quit = MenuItem::with_id(app, "quit", "Quit (mouse goes back to its own profiles)", true, None::<&str>)?;
-        tray.set_menu(Some(Menu::with_items(app, &[&open, &soft, &quit])?))?;
+        tray.set_menu(Some(tray_menu(app, on)?))?;
     }
+    Ok(())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateInfo {
+    current: String,
+    latest: String,
+    available: bool,
+}
+
+/// Asks GitHub for the newest version and remembers the answer (tray item, page event).
+fn check_update(app: &AppHandle) -> Result<UpdateInfo, String> {
+    let state = app.state::<App>();
+    let rel = update::check_latest()?;
+    let available = update::is_newer(&rel.version, update::CURRENT);
+    let mut memory = update::Memory::load(&state.update_file);
+    memory.last_check = update::now_secs();
+    memory.latest = rel.version.clone();
+    memory.save(&state.update_file);
+    *state.update_ready.lock().unwrap() = available.then(|| rel.version.clone());
+    let _ = soft_item_sync(app, state.software_on.load(Ordering::SeqCst));
+    if available {
+        let _ = app.emit("update-available", serde_json::json!({ "version": rel.version }));
+    }
+    Ok(UpdateInfo { current: update::CURRENT.into(), latest: rel.version, available })
+}
+
+fn update_prompt(version: &str) -> String {
+    format!(
+        "Mouse Settings {version} is out (you have {}).\n\nInstall it now? The app closes, updates and opens \
+         again by itself. The mouse uses its own profiles for those few seconds.",
+        update::CURRENT
+    )
+}
+
+/// The tray's update item: installs a version found earlier, or checks and says what it found.
+fn update_from_tray(app: &AppHandle) {
+    let state = app.state::<App>();
+    if state.update_busy.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let ready = state.update_ready.lock().unwrap().clone();
+    match ready {
+        Some(version) => install_and_report(app, &version),
+        None => match check_update(app) {
+            Ok(info) if info.available => {
+                if update::message(&update_prompt(&info.latest), true) {
+                    install_and_report(app, &info.latest);
+                }
+            }
+            Ok(info) => {
+                update::message(&format!("You have the latest version ({}).", info.current), false);
+            }
+            Err(e) => {
+                update::message(&e, false);
+            }
+        },
+    }
+    state.update_busy.store(false, Ordering::SeqCst);
+}
+
+/// At start: shows a version found earlier in the tray, and checks GitHub if the last
+/// check was a day or more ago. Each new version is offered in a prompt once.
+fn auto_check_update(app: AppHandle) {
+    std::thread::spawn(move || {
+        let state = app.state::<App>();
+        let memory = update::Memory::load(&state.update_file);
+        if update::is_newer(&memory.latest, update::CURRENT) {
+            *state.update_ready.lock().unwrap() = Some(memory.latest.clone());
+            let _ = soft_item_sync(&app, state.software_on.load(Ordering::SeqCst));
+        }
+        update::clean_up();
+        if !cfg!(windows) || !memory.due(update::now_secs()) {
+            return;
+        }
+        // Let the app take the mouse first; a check is never urgent.
+        std::thread::sleep(Duration::from_secs(20));
+        if state.update_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Ok(info) = check_update(&app) {
+            let mut memory = update::Memory::load(&state.update_file);
+            if info.available && memory.offered != info.latest {
+                memory.offered = info.latest.clone();
+                memory.save(&state.update_file);
+                if update::message(&update_prompt(&info.latest), true) {
+                    install_and_report(&app, &info.latest);
+                }
+            }
+        }
+        state.update_busy.store(false, Ordering::SeqCst);
+    });
+}
+
+fn install_and_report(app: &AppHandle, version: &str) {
+    if let Err(e) = install_update_now(app, version) {
+        update::message(&format!("The update didn't install.\n\n{e}"), false);
+    }
+}
+
+/// Downloads and checks the installer, hands the mouse back, runs the installer and quits
+/// (the installer restarts the app). A copy that wasn't installed, or has no signing key,
+/// opens the download page instead.
+fn install_update_now(app: &AppHandle, version: &str) -> Result<(), String> {
+    if !update::installed() || !update::has_signing_key() {
+        return update::shell_open(update::PAGE, "");
+    }
+    let rel = update::Release { version: version.to_string() };
+    let (path, sig) = update::fetch_installer(&rel)?;
+    if !update::verify_file(&path, &sig) {
+        return Err("The installer changed after it was checked, so it wasn't run.".into());
+    }
+    let state = app.state::<App>();
+    // Give the mouse back before the installer closes the app, so it's never left diverted.
+    let _ = state.worker.session_blocking(Duration::from_secs(3), |s| s.stop_software());
+    if let Err(e) = update::run_installer(&path) {
+        // Software mode is still on in the settings file: take the mouse again.
+        if state.software_on.load(Ordering::SeqCst) {
+            if let Ok(store) = Store::load(&state.store_path) {
+                let soft = state.new_soft(store);
+                let _ = state.worker.session_blocking(Duration::from_secs(3), move |s| {
+                    if s.soft.is_none() {
+                        s.soft = Some(soft);
+                    }
+                });
+            }
+        }
+        return Err(e);
+    }
+    app.exit(0);
     Ok(())
 }
 
@@ -499,6 +669,9 @@ fn main() {
                 store_path,
                 emit,
                 software_on: Arc::new(AtomicBool::new(on)),
+                update_file: data.join("update.json"),
+                update_ready: Mutex::new(None),
+                update_busy: AtomicBool::new(false),
             };
             app.manage(state);
             // Signing out or shutting down skips the normal exit: hand the mouse back then too.
@@ -508,6 +681,7 @@ fn main() {
                 let _ = state.worker.session_blocking(Duration::from_secs(3), |s| s.stop_software());
             });
             build_tray(app, on)?;
+            auto_check_update(app.handle().clone());
             // Started by "Start with Windows": stay in the tray without making the window
             // (software mode keeps running). Otherwise open it.
             if !(on && autostart::started_hidden()) {
@@ -543,6 +717,8 @@ fn main() {
             set_profile_count,
             autostart_status,
             set_autostart,
+            check_for_update,
+            install_update,
         ])
         .build(tauri::generate_context!())
         .expect("failed to start Mouse Settings");
