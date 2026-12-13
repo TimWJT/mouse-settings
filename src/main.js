@@ -157,11 +157,12 @@ const state = {
   selectedZone: 0,
   showRaw: false,
   saveState: 'saved', // 'saved' | 'saving' | 'error'
-  // The software-mode run the page loaded (0: off). Sent with every change, so the app
+  // The mode session that loaded this profile. Sent with every change, so the app
   // refuses an edit made before a mode switch instead of saving it to the other mode.
   modeSession: null,
-  // An edit a forced reload replaced before it could be saved (see parkLostEdit), or null.
-  lostEdit: null,
+  // Drafts displaced by an external mode or profile switch.
+  lostEdits: readLostEdits(),
+  loadedSoftware: false,
   toast: '',
   toastErr: false,
   toastUndo: null,
@@ -320,13 +321,14 @@ async function flushAutoSave({ fromSettle = false } = {}) {
   saveInFlight = true;
   let ok = false;
   const addr = state.address;
+  const session = state.modeSession;
   const baseSnap = clone(state.base);
   const nextSnap = clone(state.settings);
   try {
-    const report = await api.saveProfile(addr, baseSnap, nextSnap, state.modeSession);
+    const report = await api.saveProfile(addr, baseSnap, nextSnap, session);
     noteReload(report);
     // Another profile may have been loaded while this write ran; its base is not ours to touch.
-    if (state.address === addr) {
+    if (state.modeSession === session && state.address === addr) {
       state.base = nextSnap;
       if (equal(state.settings, nextSnap)) state.saveState = 'saved';
       // Edited again while this write ran: save that too, now if no wait is pending
@@ -334,9 +336,9 @@ async function flushAutoSave({ fromSettle = false } = {}) {
       else if (!autoSaveTimer) saveQueued = true;
     }
     ok = true;
-    api.listBackups().then(b => { state.backups = b; render(); }).catch(() => {});
+    api.listBackups(session).then(b => { if (session === state.modeSession) { state.backups = b; render(); } }).catch(() => {});
   } catch (err) {
-    if (state.address === addr) state.saveState = 'error';
+    if (state.modeSession === session && state.address === addr) state.saveState = 'error';
     showToast(err?.message || String(err), { err: true });
     if (/not found|Lost the connection|stopped answering/i.test(err?.message || String(err))) {
       state.connected = false;
@@ -358,7 +360,7 @@ async function flushAutoSave({ fromSettle = false } = {}) {
  *  mouse keeps running the old settings until then. */
 function noteReload(report) {
   if (report?.reloadFailed) {
-    showToast("Saved to the mouse, but it's still running the old settings. Switch profiles or replug it to use them.", { err: true });
+    showToast("Saved to the mouse. Couldn’t confirm it applied the change. Switch profiles or replug to check.", { err: true });
   }
 }
 
@@ -388,10 +390,25 @@ async function settleAutoSave() {
  *  saves pending edits first. If that fails, says `msg` and stops. Only doing the same thing
  *  again, with no new edit in between, goes ahead and discards the edit. */
 let discardArmed = null;
-async function settleOrConfirm(msg) {
+let pendingImport = null;
+function confirmImport(file, saved = true) {
+  if (!file.startsWith('legacy-')) return true;
+  const key = JSON.stringify([state.modeSession, file, saved, state.address, state.settings]);
+  if (pendingImport?.key === key && Date.now() < pendingImport.until) {
+    pendingImport = null;
+    return true;
+  }
+  pendingImport = { key, until: Date.now() + 4500 };
+  const mode = state.loadedSoftware ? 'software' : 'onboard';
+  const [, kind, id] = file.split('-');
+  showToast(`Unknown backup mode. Import again to ${saved ? '' : 'discard unsaved changes and '}replace ${mode} ${kind} ${id}.`, { err: true });
+  return false;
+}
+async function settleOrConfirm(msg, target = '') {
+  const key = JSON.stringify([msg, target, state.modeSession, state.address, state.settings]);
   if (await settleAutoSave()) { discardArmed = null; return true; }
-  if (discardArmed === msg) { discardArmed = null; return true; }
-  discardArmed = msg;
+  if (discardArmed === key) { discardArmed = null; return true; }
+  discardArmed = key;
   showToast(msg, { err: true });
   return false;
 }
@@ -403,20 +420,22 @@ async function closeAfterSaving(quit) {
   if (closing) return;
   closing = true;
   try {
-    const verb = quit ? 'quit' : 'close';
+    const saved = await settleAutoSave();
     const ms = state.macroStudio;
-    if (ms && JSON.stringify({ draft: ms.draft, meta: ms.meta }) !== ms.fullSnapshot) {
-      const draftMsg = `Your macro "${ms.draft.name || 'Untitled'}" isn't saved yet. Save it, or ${verb} again to discard it.`;
-      if (discardArmed !== draftMsg) {
-        discardArmed = draftMsg;
-        showToast(draftMsg, { err: true });
+    const macro = ms && JSON.stringify({ draft: ms.draft, meta: ms.meta });
+    const unsaved = [!saved && 'profile', ms && macro !== ms.fullSnapshot && 'macro'].filter(Boolean);
+    if (unsaved.length) {
+      const key = JSON.stringify(['close', quit, state.modeSession, state.address, state.settings, macro, saved]);
+      if (discardArmed !== key) {
+        discardArmed = key;
+        showToast(`Unsaved ${unsaved.join(' and ')} changes. ${quit ? 'Quit' : 'Close'} again to discard them.`, { err: true });
         return;
       }
     }
-    if (!(await settleOrConfirm(`Couldn't save your last change. ${quit ? 'Quit' : 'Close'} again to discard it.`))) return;
+    discardArmed = null;
     await api.allowClose(quit);
-  } catch {
-    await api.allowClose(quit).catch(() => {});
+  } catch (err) {
+    showToast(err?.message || String(err), { err: true });
   } finally {
     closing = false;
   }
@@ -451,8 +470,8 @@ function runDeferred() {
 
 /** Saves pending edits, then makes `addr` the active profile and loads it. Returns true if switched. */
 async function switchProfile(addr) {
-  if (!(await settleOrConfirm("Couldn't save your last change, so you're still on this profile. Switch again to discard it."))) return false;
-  await api.setCurrentProfile(addr);
+  if (!(await settleOrConfirm("Couldn't save your last change, so you're still on this profile. Switch again to discard it.", addr))) return false;
+  await api.setCurrentProfile(addr, state.modeSession);
   await loadProfile(addr);
   return true;
 }
@@ -466,38 +485,63 @@ function profileName(addr) {
 /** Keeps the unsaved edit on screen before a reload the user didn't ask for replaces it
  *  (software mode switched from the tray, or the mouse changed profile, after its save
  *  failed). `recoverLostEdit()` puts it back; `dismissLostEdit()` forgets it. */
-function parkLostEdit() {
-  state.lostEdit = {
-    address: state.address,
-    profile: profileName(state.address),
-    software: Boolean(state.software?.enabled),
-    base: clone(state.base),
-    settings: clone(state.settings),
-  };
+function readLostEdits() {
+  try {
+    const list = JSON.parse(localStorage.getItem('ms_lost_edits') || '[]');
+    return list.filter(x => Number.isInteger(x?.address) && typeof x.software === 'boolean' && x.base && x.settings);
+  } catch { return []; }
 }
 
-/** Puts a parked edit back as a new edit (it then saves like any other): only what that
- *  edit changed, on top of the profile as it is now, in the mode it was made in. */
+function storeLostEdits() {
+  try { localStorage.setItem('ms_lost_edits', JSON.stringify(state.lostEdits)); }
+  catch { showToast("Couldn't keep the unsaved changes after closing.", { err: true }); }
+}
+
+function parkLostEdit() {
+  // The incoming status may already describe the other mode. Use the loaded profile.
+  const edit = {
+    address: state.address, software: state.loadedSoftware,
+    base: clone(state.base), settings: clone(state.settings),
+  };
+  if (!state.lostEdits.some(x => equal(x, edit))) state.lostEdits.unshift(edit);
+  storeLostEdits();
+}
+
 async function recoverLostEdit() {
-  const lost = state.lostEdit;
-  if (!lost) return;
-  if (Boolean(state.software?.enabled) !== lost.software) {
-    const want = lost.software ? 'on' : 'off';
-    showToast(`That change was made with software mode ${want}. Turn software mode ${want} to put it back.`, { err: true });
+  const lost = state.lostEdits[0];
+  if (!lost || !state.connected || !state.settings) return;
+  if (state.loadedSoftware !== lost.software) {
+    showToast(`Switch to ${lost.software ? 'software' : 'onboard'} mode to recover this change.`, { err: true });
     return;
   }
-  if (state.address !== lost.address && !(await switchProfile(lost.address))) return;
-  if (state.address !== lost.address || !state.settings) return;
-  pushHistory();
-  for (const k of Object.keys(lost.settings)) {
-    if (!equal(lost.settings[k], lost.base[k])) state.settings[k] = clone(lost.settings[k]);
-  }
-  state.lostEdit = null;
-  scheduleAutoSave(`Put back your change to ${lost.profile}`);
+  try {
+    if (state.address !== lost.address && !(await switchProfile(lost.address))) return;
+    if (state.address !== lost.address || !state.settings) return;
+    const draft = clone(state.settings);
+    for (const key of Object.keys(draft)) {
+      if (equal(lost.settings[key], lost.base[key])) continue;
+      if (!equal(draft[key], lost.base[key]) && !equal(draft[key], lost.settings[key])) {
+        showToast("This setting has changed again. Recovery stopped to keep your newer edit.", { err: true });
+        return;
+      }
+      // A macro number alone cannot identify a macro after a restart or mode change.
+      if (['buttons', 'gshiftButtons'].includes(key) && lost.settings[key].some((b, i) =>
+        b.kind === 'macro' && !equal(b, draft[key][i]))) {
+        showToast("Check the macro and bind it again. Its number may have been reused.", { err: true });
+        return;
+      }
+      draft[key] = clone(lost.settings[key]);
+    }
+    pushHistory();
+    state.settings = draft;
+    scheduleAutoSave();
+    if (await settleAutoSave()) dismissLostEdit();
+  } catch (err) { showToast(err?.message || String(err), { err: true }); }
 }
 
 function dismissLostEdit() {
-  state.lostEdit = null;
+  state.lostEdits.shift();
+  storeLostEdits();
   render();
 }
 
@@ -555,7 +599,10 @@ function setSelectedDpi(fn) {
 
 /* ---- Hardware Loading ---- */
 async function loadProfile(address) {
-  const res = await api.readProfile(address);
+  displayProfile(await api.readProfile(address, state.modeSession));
+}
+
+function displayProfile(res) {
   state.address = res.address;
   state.base = clone(res.settings);
   state.settings = clone(res.settings);
@@ -578,11 +625,22 @@ async function loadMouse() {
   render();
   try {
     const [swStatus, autostart] = await Promise.all([
-      api.softwareStatus().catch(() => state.software),
+      api.softwareStatus(),
       api.autostartStatus().catch(() => false),
     ]);
     state.software = swStatus;
-    state.modeSession = swStatus?.session ?? null;
+    if (!Number.isSafeInteger(swStatus?.session)) throw new Error("Couldn't confirm the active mode.");
+    const session = swStatus.session;
+    if (state.modeSession !== session) {
+      state.renamingMacro = state.dragPayload = state.copiedBind = state.ctxMenu = null;
+      state.toastUndo = null;
+      state.backups = [];
+      state.macroBackups = [];
+      state.macros = [];
+      state.settings = state.base = null;
+      state.modeSession = session;
+      state.loadedSoftware = swStatus.enabled;
+    }
     state.autostart = Boolean(autostart);
     const info = await api.mouseInfo();
     state.info = info;
@@ -593,15 +651,16 @@ async function loadMouse() {
     const startAddr = writable.includes(info.currentProfile) ? info.currentProfile : state.writableSlots[0];
     state.copyFrom = state.writableSlots[0];
     state.copyTo = state.writableSlots[1] ?? state.writableSlots[0];
-    const [macros, backups, macroBackups] = await Promise.all([
-      api.listMacros().catch(() => []),
-      api.listBackups().catch(() => []),
-      api.listMacroBackups().catch(() => []),
+    const [macros, backups, macroBackups, profile] = await Promise.all([
+      api.listMacros(session).catch(() => []),
+      api.listBackups(session).catch(() => []),
+      api.listMacroBackups(session).catch(() => []),
+      api.readProfile(startAddr, session),
     ]);
     state.macros = macros;
     state.backups = backups;
     state.macroBackups = macroBackups;
-    await loadProfile(startAddr);
+    displayProfile(profile);
   } catch (err) {
     state.connected = false;
     state.errorText = err?.message || String(err);
@@ -655,14 +714,15 @@ function currentKeyParts() {
   return state.keyPickUsage != null ? [...mods, USAGE_NAME[state.keyPickUsage] ?? `Key ${state.keyPickUsage}`] : mods;
 }
 const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
+function macroKey(id) { return (state.loadedSoftware ? 'software:' : 'onboard:') + id; }
 function macroMetaFor(id) {
-  const m = { color: null, useStdDelay: false, stdDelayMs: 50, showDownUp: true, ...(state.macroMeta[id] || {}) };
+  const m = { color: null, useStdDelay: false, stdDelayMs: 50, showDownUp: true, ...(state.macroMeta[macroKey(id)] || {}) };
   if (!HEX_COLOR.test(m.color || '')) m.color = null; // stored in localStorage, goes into HTML
   m.stdDelayMs = Math.max(1, Math.min(5000, Math.round(Number(m.stdDelayMs)) || 50));
   return m;
 }
 function setMacroMetaFor(id, patch) {
-  state.macroMeta[id] = { ...macroMetaFor(id), ...patch };
+  state.macroMeta[macroKey(id)] = { ...macroMetaFor(id), ...patch };
   saveMacroMeta(state.macroMeta);
 }
 function assignBinding(slotIdx, binding, skipHistory = false) {
@@ -1372,8 +1432,8 @@ function renderSettingsMain() {
   const unifiedBackups = [
     ...s.backups.map(b => ({ kind: 'profile', label: profileName(b.address), savedAt: b.savedAt, file: b.file, address: b.address })),
     ...s.macroBackups.map(b => ({ kind: 'macro', label: `Macro: ${b.name || `Slot ${b.sector}`}`, savedAt: b.savedAt, file: b.file })),
-  ].sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0)).slice(0, 8);
-  const latestForActive = s.backups.find(b => b.address === s.address);
+  ].sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0));
+  const latestForActive = s.backups.find(b => b.address === s.address && !b.file.startsWith('legacy-'));
 
   const sw = s.software || { enabled: false, armed: false, lastError: null, supported: false };
   const swStatusText = sw.lastError
@@ -1476,7 +1536,7 @@ function renderSettingsMain() {
         <div data-style="display:flex; align-items:center; justify-content:space-between; gap:10px;">
           <div>
             <div data-style="font-size:var(--fs-section); font-weight:600;">Restore Points</div>
-            <div data-style="font-size:var(--fs-label); color:var(--t3); margin-top:2px;">Saved automatically before every write to your mouse.</div>
+            <div data-style="font-size:var(--fs-label); color:var(--t3); margin-top:2px;">${s.loadedSoftware ? 'Saved before restores and up to once every five minutes while editing each profile.' : 'Saved before writes to your mouse.'}</div>
           </div>
           <div data-style="display:flex; align-items:center; gap:8px;">
             <button data-backup-all class="mini-btn">Back up all profiles</button>
@@ -1486,10 +1546,10 @@ function renderSettingsMain() {
         ${unifiedBackups.length === 0 ? `<div data-style="font-size:var(--fs-control); color:var(--t3);">No restore points yet.</div>` : unifiedBackups.map(bk => `
           <div data-style="padding:10px 14px; border-radius:11px; background:var(--bg-canvas); display:flex; align-items:center; justify-content:space-between;">
             <div data-style="display:flex; align-items:center; gap:10px;">
-              <span data-style="font-size:var(--fs-control); font-weight:600;">${esc(bk.label)}</span>
+              <span data-style="font-size:var(--fs-control); font-weight:600;">${esc(bk.label)}${bk.file.startsWith('legacy-') ? ' · Unknown mode' : ''}</span>
               <span class="mono" data-style="font-size:var(--fs-label); color:var(--t3);">${formatRelativeWhen(bk.savedAt)}</span>
             </div>
-            <button ${bk.kind === 'profile' ? `data-restore-backup="${esc(bk.file)}"` : `data-restore-macro-backup="${esc(bk.file)}"`} class="mini-btn">Restore</button>
+            <button ${bk.kind === 'profile' ? `data-restore-backup="${esc(bk.file)}"` : `data-restore-macro-backup="${esc(bk.file)}"`} class="mini-btn">${bk.file.startsWith('legacy-') ? 'Import' : 'Restore'}</button>
           </div>`).join('')}
       </div>
 
@@ -1623,10 +1683,15 @@ function render() {
         </div>
 
         <div class="sidebar-foot">
+          ${s.lostEdits.length ? `<div class="foot-status">
+            <div class="foot-line">Unsaved · ${s.lostEdits[0].software ? 'Software' : 'Onboard'} P${s.lostEdits[0].address}</div>
+            <div><button class="mini-btn accent" data-recover-edit>Recover</button>
+            <button class="mini-btn" data-dismiss-lost-edit>Discard</button></div>
+          </div>` : ''}
           ${s.connected ? `
             <div class="foot-status">
               ${s.info?.mode === 'software' ? `<div class="foot-line"><span class="foot-dot"></span>Mouse run by this app</div>` : ''}
-              <div class="foot-line save-status" data-style="color:${s.saveState === 'error' ? '#f87171' : s.saveState === 'saving' ? 'var(--a)' : 'var(--t3)'};">${s.saveState === 'saving' ? 'Saving…' : s.saveState === 'error' ? "Couldn't save" : 'All changes saved'}</div>
+              <div class="foot-line save-status" data-style="color:${s.saveState === 'error' ? '#f87171' : s.saveState === 'saving' ? 'var(--a)' : 'var(--t3)'};">${s.saveState === 'saving' ? 'Saving…' : s.saveState === 'error' ? "Couldn't save" : s.loadedSoftware && s.software?.lastError ? 'Saved · Check Settings' : 'All changes saved'}</div>
             </div>
           ` : ''}
           <button class="nav-btn ${s.tab === 'settings' ? 'active' : ''}" data-tab="settings">
@@ -1793,7 +1858,7 @@ async function finishRename(save) {
   try {
     await exclusive(async () => {
       const saved = await api.saveMacro({ ...clone(m), name }, state.modeSession);
-      state.macros = await api.listMacros();
+      state.macros = await api.listMacros(state.modeSession);
       if (state.macroStudio?.draft?.id === saved.id) state.macroStudio.draft.name = saved.name;
       SFX.bind();
       showToast(`Renamed to "${saved.name}"`);
@@ -1884,8 +1949,8 @@ async function saveCurrentMacroNow() {
   try {
     const saved = await api.saveMacro(toSave, ms.session);
     setMacroMetaFor(saved.id, ms.meta);
-    state.macros = await api.listMacros();
-    state.macroBackups = await api.listMacroBackups().catch(() => state.macroBackups);
+    state.macros = await api.listMacros(state.modeSession);
+    state.macroBackups = await api.listMacroBackups(state.modeSession).catch(() => state.macroBackups);
     state.macroStudio = null;
     SFX.bind();
     showToast(`Saved macro "${saved.name}"`);
@@ -1896,15 +1961,21 @@ async function saveCurrentMacroNow() {
 
 function deleteMacroById(id) { return exclusive(() => deleteMacroNow(id)); }
 async function deleteMacroNow(id) {
+  const session = state.modeSession;
+  const ms = state.macroStudio;
+  if (ms && ms.draft.id === id && ms.session !== session) {
+    showToast("This macro belongs to an earlier session. Reopen it before deleting.", { err: true });
+    return;
+  }
   const target = state.macros.find(x => x.id === id);
   try {
     // The backup file of exactly this erase (null when the sector was already empty).
     const backupFile = await api.deleteMacro(id, state.modeSession);
-    state.macros = await api.listMacros();
-    state.macroBackups = await api.listMacroBackups().catch(() => state.macroBackups);
+    state.macros = await api.listMacros(state.modeSession);
+    state.macroBackups = await api.listMacroBackups(state.modeSession).catch(() => state.macroBackups);
     if (state.macroStudio?.draft?.id === id) state.macroStudio = null;
-    const oldMeta = state.macroMeta[id];
-    delete state.macroMeta[id]; // the sector may be reused by a different macro
+    const oldMeta = state.macroMeta[macroKey(id)];
+    delete state.macroMeta[macroKey(id)]; // the sector may be reused by a different macro
     saveMacroMeta(state.macroMeta);
     SFX.del();
     showToast(
@@ -1912,10 +1983,10 @@ async function deleteMacroNow(id) {
       {
         undoFn: typeof backupFile === 'string' ? () => exclusive(async () => {
           try {
-            await api.restoreMacroBackup(backupFile, state.modeSession);
-            if (oldMeta) { state.macroMeta[id] = oldMeta; saveMacroMeta(state.macroMeta); }
-            state.macros = await api.listMacros();
-            state.macroBackups = await api.listMacroBackups().catch(() => state.macroBackups);
+            await api.restoreMacroBackup(backupFile, session);
+            if (oldMeta) { state.macroMeta[macroKey(id)] = oldMeta; saveMacroMeta(state.macroMeta); }
+            state.macros = await api.listMacros(state.modeSession);
+            state.macroBackups = await api.listMacroBackups(state.modeSession).catch(() => state.macroBackups);
             showToast(`Restored "${target?.name || 'macro'}"`);
           } catch (e) {
             showToast(e?.message || String(e), { err: true });
@@ -2610,12 +2681,13 @@ document.addEventListener('click', async e => {
     } else if (act === 'overwrite' && state.settings) {
       try {
         await exclusive(async () => {
-          if (!(await settleOrConfirm("Couldn't save your last change before copying. Try again to continue anyway."))) return;
-          const dst = await api.readProfile(addr);
-          noteReload(await api.saveProfile(addr, dst.settings, state.settings, state.modeSession));
-          state.backups = await api.listBackups().catch(() => state.backups);
+          if (!(await settleOrConfirm("Couldn't save your last change before copying. Try again to continue anyway.", addr))) return;
+          const dst = await api.readProfile(addr, state.modeSession);
+          const report = await api.saveProfile(addr, dst.settings, state.settings, state.modeSession);
+          state.backups = await api.listBackups(state.modeSession).catch(() => state.backups);
           SFX.bind();
           showToast(`Copied to ${profileName(addr)}`);
+          noteReload(report);
         });
       } catch (err) { showToast(err?.message || String(err), { err: true }); }
     }
@@ -2654,8 +2726,8 @@ document.addEventListener('click', async e => {
       try {
         await exclusive(async () => {
           const copy = await api.saveMacro({ ...clone(m), id: null, name: truncateUtf8(`${m.name} Copy`) }, state.modeSession);
-          if (state.macroMeta[m.id]) setMacroMetaFor(copy.id, state.macroMeta[m.id]);
-          state.macros = await api.listMacros();
+          if (state.macroMeta[macroKey(m.id)]) setMacroMetaFor(copy.id, state.macroMeta[macroKey(m.id)]);
+          state.macros = await api.listMacros(state.modeSession);
           SFX.bind();
           showToast(`Duplicated "${copy.name}"`);
         });
@@ -2889,7 +2961,14 @@ document.addEventListener('click', async e => {
     return;
   }
   if ('useOnboard' in btn.dataset) {
-    try { await exclusive(async () => { await api.setOnboardMode(true); await loadMouse(); showToast('Switched to onboard memory'); }); }
+    try {
+      await exclusive(async () => {
+        if (!(await settleOrConfirm("Couldn't save your last change. Switch again to discard it."))) return;
+        await api.setOnboardMode(true, state.modeSession);
+        await loadMouse();
+        showToast('Switched to onboard memory');
+      });
+    }
     catch (err) { showToast(err?.message || String(err), { err: true }); }
     return;
   }
@@ -2899,13 +2978,14 @@ document.addEventListener('click', async e => {
     if (state.copyFrom === state.copyTo) return;
     try {
       await exclusive(async () => {
-        if (!(await settleOrConfirm("Couldn't save your last change before copying. Try again to continue anyway."))) return;
-        const [src, dst] = await Promise.all([api.readProfile(state.copyFrom), api.readProfile(state.copyTo)]);
-        noteReload(await api.saveProfile(state.copyTo, dst.settings, src.settings, state.modeSession));
+        if (!(await settleOrConfirm("Couldn't save your last change before copying. Try again to continue anyway.", [state.copyFrom, state.copyTo]))) return;
+        const [src, dst] = await Promise.all([api.readProfile(state.copyFrom, state.modeSession), api.readProfile(state.copyTo, state.modeSession)]);
+        const report = await api.saveProfile(state.copyTo, dst.settings, src.settings, state.modeSession);
         if (state.address === state.copyTo) await loadProfile(state.address);
-        state.backups = await api.listBackups().catch(() => state.backups);
+        state.backups = await api.listBackups(state.modeSession).catch(() => state.backups);
         SFX.bind();
         showToast(`Copied ${profileName(state.copyFrom)} → ${profileName(state.copyTo)}`);
+        noteReload(report);
       });
     } catch (err) { showToast(err?.message || String(err), { err: true }); }
     return;
@@ -3075,7 +3155,7 @@ document.addEventListener('click', async e => {
     try {
       await exclusive(async () => {
         if (!(await settleOrConfirm("Couldn't save your last change before switching mode. Switch again to discard it."))) return;
-        state.software = await api.setSoftwareMode(next);
+        state.software = await api.setSoftwareMode(next, state.modeSession);
         await loadMouse();
         SFX.click();
       });
@@ -3095,8 +3175,8 @@ document.addEventListener('click', async e => {
     if (count === state.writableSlots.length) return;
     try {
       await exclusive(async () => {
-        if (!(await settleOrConfirm("Couldn't save your last change before changing profiles. Try again to discard it."))) return;
-        await api.setProfileCount(count);
+        if (!(await settleOrConfirm("Couldn't save your last change before changing profiles. Try again to discard it.", count))) return;
+        await api.setProfileCount(count, state.modeSession);
         await loadMouse();
         SFX.bind();
         showToast(`${count} profile${count === 1 ? '' : 's'} active`);
@@ -3107,15 +3187,15 @@ document.addEventListener('click', async e => {
   if ('backupAll' in btn.dataset) {
     try {
       await exclusive(async () => {
-        const files = await api.backupAllProfiles();
-        state.backups = await api.listBackups().catch(() => state.backups);
+        const files = await api.backupAllProfiles(state.modeSession);
+        state.backups = await api.listBackups(state.modeSession).catch(() => state.backups);
         SFX.bind();
         showToast(`Backed up ${files.length} profile${files.length === 1 ? '' : 's'}`);
       });
     } catch (err) { showToast(err?.message || String(err), { err: true }); }
     return;
   }
-  // Buttons for a parked edit (state.lostEdit); the page shows them while one is kept.
+  // Buttons for a parked edit (state.lostEdits); the page shows them while one is kept.
   if ('recoverEdit' in btn.dataset) { exclusive(recoverLostEdit); return; }
   if ('dismissLostEdit' in btn.dataset) { dismissLostEdit(); return; }
   if ('refresh' in btn.dataset) {
@@ -3128,13 +3208,12 @@ document.addEventListener('click', async e => {
     const file = btn.dataset.restoreBackup;
     try {
       await exclusive(async () => {
-        const targetAddr = state.backups.find(b => b.file === file)?.address;
-        if (targetAddr === state.address) {
-          await cancelAutoSave();
-        } else if (!(await settleOrConfirm("Couldn't save your last change before restoring. Try again to continue anyway."))) return;
+        if (file.startsWith('legacy-')) {
+          if (!confirmImport(file, await settleAutoSave())) return;
+        } else if (!(await settleOrConfirm("Couldn't save your last change. Restore again to discard it.", file))) return;
         const report = await api.restoreBackup(file, state.modeSession);
         await loadProfile(state.address);
-        state.backups = await api.listBackups().catch(() => state.backups);
+        state.backups = await api.listBackups(state.modeSession).catch(() => state.backups);
         SFX.bind();
         const kept = report?.keptMacroButtons || 0;
         showToast(kept
@@ -3149,9 +3228,10 @@ document.addEventListener('click', async e => {
     const file = btn.dataset.restoreMacroBackup;
     try {
       await exclusive(async () => {
+        if (!confirmImport(file)) return;
         await api.restoreMacroBackup(file, state.modeSession);
-        state.macros = await api.listMacros();
-        state.macroBackups = await api.listMacroBackups().catch(() => state.macroBackups);
+        state.macros = await api.listMacros(state.modeSession);
+        state.macroBackups = await api.listMacroBackups(state.modeSession).catch(() => state.macroBackups);
         SFX.bind();
         showToast('Macro backup restored');
       });
@@ -3292,7 +3372,7 @@ listen('software-status', status => {
       const lost = state.settings && state.base && !equal(state.settings, state.base);
       if (lost) parkLostEdit();
       await loadMouse();
-      if (lost) showToast("Your last change couldn't be saved, so it was undone.", { err: true });
+      if (lost) showToast("Your last change couldn't be saved, so it was kept for recovery.", { err: true });
     });
   } else {
     render();
@@ -3327,11 +3407,13 @@ listen('dpi-changed', payload => {
 });
 
 listen('profile-changed', payload => {
+  if (payload?.session != null && payload.session !== state.modeSession) return;
   const addr = payload?.address;
   if (typeof addr !== 'number') return;
   // Back on the profile already shown: a switch still waiting to run is out of date.
   if (addr === state.address) { deferred.delete('profile-changed'); return; }
   exclusiveLatest('profile-changed', async () => {
+    if (payload?.session != null && payload.session !== state.modeSession) return;
     // The mouse switched profile: finish saving the last edit to the old one first.
     await settleAutoSave();
     if (addr === state.address) return;
@@ -3339,9 +3421,9 @@ listen('profile-changed', payload => {
     const from = state.address;
     if (lost) parkLostEdit();
     await loadProfile(addr);
-    if (lost) showToast(`Your last change to ${profileName(from)} couldn't be saved, so it was undone.`, { err: true });
+    if (lost) showToast(`Your last change to ${profileName(from)} couldn't be saved, so it was kept for recovery.`, { err: true });
     render();
   });
 });
 
-loadMouse();
+exclusive(loadMouse);

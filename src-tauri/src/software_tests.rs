@@ -789,7 +789,6 @@ fn a_settings_file_with_a_bad_checksum_or_nothing_readable_is_kept_aside() {
         *hex = "zz".into();
     }
     store.save(&path).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(1100)); // a new time stamp for the copy
     let fixed = Store::load(&path).unwrap();
     assert!(fixed.profiles.is_empty() && fixed.profile_count == 0, "copied from the mouse again");
     assert!(fixed.load_note.unwrap().contains("None of the profiles"));
@@ -808,4 +807,73 @@ fn restoring_leaves_buttons_it_would_point_at_a_macro() {
     assert_eq!(report.kept_macro_buttons, 1);
     assert_eq!(r.settings().buttons[5], before);
     assert_eq!(r.settings().dpi_stages[0], 400);
+}
+
+#[test]
+fn updater_does_not_launch_after_a_disconnect_or_timeout() {
+    use crate::{error::Error, hidpp::Transport, worker::Worker};
+    fn missing() -> Result<Box<dyn Transport>, Error> {
+        Err(Error::NotFound("disconnected".into()))
+    }
+    let worker = Worker::spawn(missing, Some(rig().soft), None, None);
+    let started = Arc::new(AtomicBool::new(false));
+    let flag = started.clone();
+    let err = worker.install_after_handback(Duration::from_secs(2), move || {
+        flag.store(true, Ordering::SeqCst);
+        Ok(())
+    }).unwrap_err();
+    assert!(err.contains("disconnected"), "{err}");
+    assert!(!started.load(Ordering::SeqCst));
+    let wait = Duration::from_secs(2);
+    worker.session_blocking(wait, |s| s.stop_software()).unwrap().unwrap();
+    assert!(worker.install_after_handback(wait, || Ok(())).is_err(), "still disconnected after switching off");
+
+    let worker = Worker::spawn(missing, None, None, None);
+    let (tx, rx) = std::sync::mpsc::channel();
+    worker.session_blocking(Duration::ZERO, move |_| rx.recv().unwrap());
+    let flag = started.clone();
+    assert!(worker.install_after_handback(Duration::from_millis(10), move || {
+        flag.store(true, Ordering::SeqCst);
+        Ok(())
+    }).is_err());
+    tx.send(()).unwrap();
+    worker.session_blocking(Duration::from_secs(2), |_| ()).unwrap();
+    assert!(!started.load(Ordering::SeqCst));
+}
+
+#[test]
+fn failed_installer_keeps_the_same_software_session() {
+    use crate::{error::Error, hidpp::Transport, worker::Worker};
+    fn open() -> Result<Box<dyn Transport>, Error> { Ok(Box::new(MockMouse::new())) }
+    let soft = rig().soft;
+    let token = soft.session;
+    let worker = Worker::spawn(open, Some(soft), None, None);
+    let wait = Duration::from_secs(2);
+    assert_eq!(worker.install_after_handback(wait, || Err("launch failed".into())).unwrap_err(), "launch failed");
+    assert_eq!(worker.session_blocking(wait, |s| s.token()), Some(token));
+}
+
+#[test]
+fn empty_profiles_with_an_active_count_are_damaged_not_a_fresh_install() {
+    let r = rig();
+    let path = r.dir.join("software.json");
+    let mut store = Store::load(&path).unwrap();
+    store.profiles.clear();
+    store.save(&path).unwrap();
+    let repaired = Store::load(&path).unwrap();
+    assert_eq!(repaired.profile_count, 0);
+    assert!(repaired.load_note.is_some());
+}
+
+#[test]
+fn duplicate_macro_ids_cannot_reach_the_engine() {
+    let mut r = rig();
+    let path = r.dir.join("software.json");
+    let m = r.soft.save_macro(&Macro { id: None, ..ctrl_c() }).unwrap();
+    let mut store = Store::load(&path).unwrap();
+    store.macros.push(m);
+    store.save(&path).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    assert!(Store::load(&path).is_err());
+    assert_eq!(std::fs::read(path).unwrap(), before);
 }

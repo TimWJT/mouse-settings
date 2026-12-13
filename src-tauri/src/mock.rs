@@ -29,6 +29,7 @@ pub struct MockMouse {
     /// When set, memoryWriteEnd stores this instead of what was sent (simulates a bad write).
     pub corrupt_next_write: bool,
     pub reloads: usize,
+    pub fail_active_read: bool,
     pub unplugged: bool,
     /// When set, memoryWriteEnd fails with a hardware error after storing nothing.
     pub fail_write_end: bool,
@@ -75,6 +76,7 @@ impl MockMouse {
             writes_started: Vec::new(),
             corrupt_next_write: false,
             reloads: 0,
+            fail_active_read: false,
             unplugged: false,
             fail_write_end: false,
             refuse_dpi_once: false,
@@ -176,6 +178,7 @@ impl Transport for MockMouse {
                 self.reloads += 1;
                 self.reply(req, &[]);
             }
+            (INDEX_ONBOARD, 4) if self.fail_active_read => self.error(req, 0x02),
             (INDEX_ONBOARD, 4) => {
                 let c = self.current.to_be_bytes();
                 self.reply(req, &c);

@@ -6,28 +6,27 @@
 export function makeLiveApi(invoke) {
   return {
     mouseInfo: () => invoke('mouse_info'),
-    readProfile: address => invoke('read_profile', { address }),
-    // `session` on a change: the software-mode run the page loaded (`softwareStatus().session`,
-    // 0 = off). The app refuses the change, writing nothing, if the mode was switched since.
+    readProfile: (address, session) => invoke('read_profile', { address, session }),
+    // Use the session that loaded the draft, even after a tray switch.
     saveProfile: (address, base, settings, session) => invoke('save_profile', { address, base, settings, session: session ?? null }),
-    setOnboardMode: onboard => invoke('set_onboard_mode', { onboard }),
-    setCurrentProfile: address => invoke('set_current_profile', { address }),
-    listBackups: () => invoke('list_backups'),
+    setOnboardMode: (onboard, session) => invoke('set_onboard_mode', { onboard, session }),
+    setCurrentProfile: (address, session) => invoke('set_current_profile', { address, session }),
+    listBackups: session => invoke('list_backups', { session }),
     restoreBackup: (file, session) => invoke('restore_backup', { file, session: session ?? null }),
-    listMacros: () => invoke('list_macros'),
+    listMacros: session => invoke('list_macros', { session }),
     /** `macro.id` is null for a new macro; returns the macro as stored, with its id (its sector). */
     saveMacro: (macro, session) => invoke('save_macro', { macroDef: macro, session: session ?? null }),
     deleteMacro: (id, session) => invoke('delete_macro', { id, session: session ?? null }),
-    listMacroBackups: () => invoke('list_macro_backups'),
+    listMacroBackups: session => invoke('list_macro_backups', { session }),
     restoreMacroBackup: (file, session) => invoke('restore_macro_backup', { file, session: session ?? null }),
-    /** Software mode: `{ enabled, armed, lastError, supported, session }` (session 0 = off). */
+    /** Software mode: `{ enabled, armed, lastError, supported, session }`. */
     softwareStatus: () => invoke('software_status'),
     /** Turns software mode on/off (off = the mouse runs its onboard profiles). Returns the status. */
-    setSoftwareMode: enabled => invoke('set_software_mode', { enabled }),
+    setSoftwareMode: (enabled, session) => invoke('set_software_mode', { enabled, session }),
     /** Software mode: how many of profiles 1–5 are in use. */
-    setProfileCount: count => invoke('set_profile_count', { count }),
+    setProfileCount: (count, session) => invoke('set_profile_count', { count, session }),
     /** Backs up every profile in use in one go; returns the backup file names. */
-    backupAllProfiles: () => invoke('backup_all_profiles'),
+    backupAllProfiles: session => invoke('backup_all_profiles', { session }),
     /** Windows: whether the app starts (hidden in the tray) at sign-in. */
     autostartStatus: () => invoke('autostart_status'),
     /** Turns "Start with Windows" on/off; returns the new state. */

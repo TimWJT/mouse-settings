@@ -51,9 +51,11 @@ const MODE_CHECK: Duration = Duration::from_secs(3);
 
 pub type Emit = Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;
 
-/// Gives each software-mode run its own number (0 means software mode is off), so a page
-/// edit made in one run can't be saved into another after the mode was switched.
-static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+/// Each run has a distinct token. Odd tokens identify software backups, even ones onboard.
+pub fn next_session(software: bool) -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed) * 2 + u64::from(software)
+}
 
 /// The app's own settings file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,6 +96,25 @@ fn from_hex(s: &str) -> Option<Vec<u8>> {
         .flatten()
 }
 
+/// Never overwrite an earlier recovery copy, even in the same second.
+fn keep_damaged(path: &Path, bytes: &[u8]) -> Result<PathBuf, Error> {
+    use std::io::Write;
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let fail = |e| Error::Invalid(format!("Couldn't preserve the damaged settings file ({e}). Software mode didn't start."));
+    let mut n = 0;
+    loop {
+        let aside = path.with_extension(format!("bad-{secs}-{n}.json"));
+        match fs::OpenOptions::new().write(true).create_new(true).open(&aside) {
+            Ok(mut f) => {
+                f.write_all(bytes).and_then(|_| f.sync_all()).map_err(fail)?;
+                return Ok(aside);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(fail(e)),
+        }
+    }
+}
+
 impl Store {
     /// The saved settings, or defaults if there's no file yet. A file that isn't valid JSON
     /// is moved aside (`software.bad-<time>.json`) so its macros aren't lost for good. Any
@@ -119,20 +140,16 @@ impl Store {
         };
         match serde_json::from_slice::<Store>(&bytes) {
             Ok(mut s) => {
-                s.load_note = s.repair(path)?;
+                s.load_note = s.repair(path, &bytes)?;
                 Ok(s)
             }
             Err(_) => {
-                let secs = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs());
-                let aside = path.with_extension(format!("bad-{secs}.json"));
-                fs::rename(path, &aside).map_err(|e| {
-                    Error::Invalid(format!(
-                        "The app's settings file is damaged and couldn't be moved aside ({e}), so software mode didn't start."
-                    ))
-                })?;
-                Ok(Store::default())
+                let aside = keep_damaged(path, &bytes)?;
+                fs::remove_file(path).map_err(|e| Error::Invalid(format!("Couldn't move damaged settings aside ({e})")))?;
+                Ok(Store {
+                    load_note: Some(format!("Unreadable settings were kept as {}.", aside.display())),
+                    ..Store::default()
+                })
             }
         }
     }
@@ -141,9 +158,22 @@ impl Store {
     /// fails its checksum, counts out of range), so nothing is silently dropped or saved
     /// over. The file is copied aside first (`software.bad-<time>.json`); if that copy
     /// fails, software mode doesn't start. Returns what was fixed, for the page.
-    fn repair(&mut self, path: &Path) -> Result<Option<String>, Error> {
-        if self.profiles.is_empty() {
+    fn repair(&mut self, path: &Path, bytes: &[u8]) -> Result<Option<String>, Error> {
+        if self.profiles.is_empty() && self.profile_count == 0 && self.active == 1 && self.macros.is_empty() {
             return Ok(None); // never copied from the mouse yet
+        }
+        // Never load an ambiguous or invalid macro library into the input engine.
+        let mut ids = std::collections::BTreeSet::new();
+        for m in &self.macros {
+            if !m.id.is_some_and(|id| MACRO_IDS.contains(&id) && ids.insert(id))
+                || m.offset != macros::CODE_AT || macros::encode_sector(m).is_err()
+            {
+                let aside = keep_damaged(path, bytes)?;
+                return Err(Error::Invalid(format!(
+                    "Invalid or duplicate macro in the settings file. Software mode didn't start. A copy was kept as {}.",
+                    aside.display()
+                )));
+            }
         }
         let good = |hex: &String| {
             from_hex(hex).and_then(|b| ProfileImage::from_bytes(&b).ok()).filter(|i| i.crc_ok()).is_some()
@@ -156,13 +186,7 @@ impl Store {
         if damaged.is_empty() && !extra && count_ok && active_ok {
             return Ok(None);
         }
-        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let aside = path.with_extension(format!("bad-{secs}.json"));
-        fs::copy(path, &aside).map_err(|e| {
-            Error::Invalid(format!(
-                "The app's settings file is damaged and couldn't be copied aside ({e}), so software mode didn't start."
-            ))
-        })?;
+        let aside = keep_damaged(path, bytes)?;
         let kept = format!("The original file was kept as {}.", aside.display());
         if readable.is_empty() {
             // Nothing usable: copy the profiles and macros from the mouse again.
@@ -209,7 +233,7 @@ impl Store {
 }
 
 pub struct Soft {
-    /// This run's number (see `NEXT_SESSION`).
+    /// This run's number (see `next_session`).
     pub session: u64,
     path: PathBuf,
     backups: PathBuf,
@@ -253,7 +277,7 @@ pub struct Status {
     pub armed: bool,
     pub last_error: Option<String>,
     pub supported: bool,
-    /// Which software-mode run this is (0 when off). The page sends it back with each change.
+    /// Token of the current mode run. The page sends it back with each change.
     pub session: u64,
 }
 
@@ -276,7 +300,7 @@ impl Soft {
             .collect();
         let load_note = store.load_note.take();
         let mut soft = Soft {
-            session: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
+            session: next_session(true),
             path,
             backups,
             store,
@@ -854,7 +878,7 @@ impl Soft {
     fn switched_to(&mut self, address: u16, s: Settings) {
         self.release_everything();
         self.engine.set_settings(s, true);
-        (self.emit)("profile-changed", json!({ "address": address }));
+        (self.emit)("profile-changed", json!({ "address": address, "session": self.session }));
     }
 
     pub fn set_profile_count(&mut self, count: u8) -> Result<(), Error> {
@@ -910,7 +934,7 @@ impl Soft {
             Some(_) => return Err(Error::Refused("that macro no longer exists".into())),
             None => MACRO_IDS
                 .clone()
-                .find(|i| !self.store.macros.iter().any(|x| x.id == Some(*i)))
+                .find(|i| !self.store.macros.iter().any(|x| x.id == Some(*i)) && self.macro_user(*i).is_none())
                 .ok_or_else(|| Error::Refused("there's no room for another macro".into()))?,
         };
         let saved = macros::decode_sector(id, &bytes).ok_or_else(|| Error::Invalid("The macro couldn't be stored".into()))?;
@@ -957,6 +981,9 @@ impl Soft {
 
     /// Restores a macro backup file (`bytes`: a whole sector, empty or one of this app's).
     pub fn restore_macro(&mut self, id: u16, bytes: &[u8]) -> Result<(), Error> {
+        if !MACRO_IDS.contains(&id) {
+            return Err(Error::Invalid("That macro number is out of range".into()));
+        }
         if bytes.len() != PROFILE_LEN {
             return Err(Error::Invalid("That macro backup isn't 256 bytes".into()));
         }

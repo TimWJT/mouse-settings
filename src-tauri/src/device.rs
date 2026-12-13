@@ -365,14 +365,20 @@ impl<T: Transport> Mouse<T> {
         }
         // Make the mouse pick up the new settings now if this is the profile in use. The
         // write already succeeded and was verified, so a failure here isn't reported as one.
-        // (If the profile in use can't be read, assume it's this one.)
-        let in_use = !matches!(self.current_profile(), Ok(c) if c != address);
-        let reloaded = in_use && self.set_current_profile(address).is_ok();
+        // Don't switch profiles if the active slot couldn't be read.
+        let (reloaded, reload_failed) = match self.current_profile() {
+            Ok(active) if active != address => (false, false),
+            Ok(_) => {
+                let ok = self.set_current_profile(address).is_ok();
+                (ok, !ok)
+            }
+            Err(_) => (false, true),
+        };
         Ok(WriteReport {
             backup_file: Some(backup_file),
             bytes_changed: changed,
             reloaded,
-            reload_failed: in_use && !reloaded,
+            reload_failed,
             kept_macro_buttons: 0,
         })
     }
@@ -724,8 +730,7 @@ pub struct WriteReport {
     pub backup_file: Option<String>,
     pub bytes_changed: usize,
     pub reloaded: bool,
-    /// The profile written is the one in use, but the mouse didn't switch to it again, so
-    /// it still runs the old settings until a profile switch or replug.
+    /// Couldn't determine the active profile or reload the active slot after a write.
     pub reload_failed: bool,
     /// A restore: buttons left as they were because the backup pointed them at a macro
     /// (macro numbers get reused, so it could have run a different macro).

@@ -36,6 +36,14 @@ On a Mac or Linux? The same page lists every other file under **Other downloads*
 3. **Backup first.** The old profile is saved to the app's data folder before every write. If the backup fails, nothing is written. Restore any backup from Settings → **Restore Points**; **Back up all profiles** saves every profile at once.
 4. **Read-back.** After writing, it reads the profile back and compares every byte. If anything fails once writing has started, the error names the backup to restore.
 
+### Recovering changes
+
+If a tray or mouse switch interrupts a failed save, the sidebar offers **Recover** or **Discard**. Switch back to the original mode to recover. The app keeps these profile drafts locally across restarts and checks for newer edits before applying them.
+
+New backups live in separate `backups/onboard` and `backups/software` folders. Software mode normally takes one restore point per edited profile every five minutes. A restore that changes a profile always backs up its previous state first.
+
+Older files in the shared folder appear as **Unknown mode**. Select **Import** twice to apply one to the current mode. An imported profile changes known settings only. Profile restores keep the current button assignment when a backup would introduce a macro binding, because macro numbers can be reused. Check the macro and bind it manually if needed. Importing a macro itself replaces the indicated slot and can affect every button that uses it.
+
 ## Running it
 
 ```bash

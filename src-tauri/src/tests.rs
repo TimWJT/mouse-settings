@@ -564,22 +564,23 @@ fn a_change_made_before_a_mode_switch_is_refused_not_redirected() {
     assert_ne!(run, 0);
     let worker = Worker::spawn(open, Some(first), None, None);
     tauri::async_runtime::block_on(async {
-        let route = |session: Option<u64>| worker.soft_or_mouse_in(session, |_, _| Ok("soft"), |_| Ok("mouse"));
-        assert_eq!(route(Some(run)).await.unwrap(), "soft");
-        assert_eq!(route(None).await.unwrap(), "soft", "no session: routed as before");
-        assert!(route(Some(0)).await.is_err(), "an onboard edit never lands in software mode");
+        let route = |session: u64| worker.soft_or_mouse_in(session, |_, _| Ok("soft"), |_| Ok("mouse"));
+        assert_eq!(route(run).await.unwrap(), "soft");
+        assert!(route(0).await.is_err(), "an onboard edit never lands in software mode");
 
         worker.session(|s| s.stop_software()).await.unwrap();
-        assert!(route(Some(run)).await.is_err(), "a software edit never lands onboard");
-        assert_eq!(route(Some(0)).await.unwrap(), "mouse");
+        assert!(route(run).await.is_err(), "a software edit never lands onboard");
+        let onboard = worker.session(|s| Ok(s.token())).await.unwrap();
+        assert_eq!(route(onboard).await.unwrap(), "mouse");
 
         // Off and on again is a new run: the old run's edit is still refused.
         let second = soft();
         let next = second.session;
         worker.session(move |s| Ok(s.soft = Some(second))).await.unwrap();
-        assert!(route(Some(run)).await.is_err());
-        assert_eq!(route(Some(next)).await.unwrap(), "soft");
+        assert!(route(run).await.is_err());
+        assert_eq!(route(next).await.unwrap(), "soft");
         worker.session(|s| s.stop_software()).await.unwrap();
+        assert!(route(onboard).await.is_err(), "onboard token expired across a round trip");
     });
 }
 
@@ -596,4 +597,16 @@ fn restoring_a_backup_leaves_buttons_it_would_point_at_a_macro() {
     let now = m.read_profile(1).unwrap().settings();
     assert_eq!(now.buttons[5], before, "kept its current setting");
     assert_eq!(now.dpi_stages[0], 400, "the rest is restored");
+}
+
+#[test]
+fn unknown_active_profile_never_forces_a_profile_switch() {
+    let mut m = mouse();
+    m.hidpp.transport_mut().current = 2;
+    m.hidpp.transport_mut().fail_active_read = true;
+    let mut s = sample().settings();
+    s.dpi_stages[0] = 400;
+    let report = m.restore_profile(1, &sample().with_settings(&s).unwrap(), no_backup).unwrap();
+    assert!(report.reload_failed && !report.reloaded);
+    assert_eq!(m.hidpp.transport_mut().current, 2);
 }

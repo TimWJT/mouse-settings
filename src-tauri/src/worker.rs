@@ -39,6 +39,7 @@ pub struct Watch {
 
 /// The worker's state: an open connection (or none until needed) and software mode.
 pub struct Session {
+    onboard_session: u64,
     open: Opener,
     mouse: Option<Mouse<Box<dyn Transport>>>,
     pub soft: Option<Soft>,
@@ -56,6 +57,17 @@ pub struct Session {
 }
 
 impl Session {
+    pub fn token(&self) -> u64 {
+        self.soft.as_ref().map_or(self.onboard_session, |s| s.session)
+    }
+
+    pub fn check_session(&self, token: u64) -> Result<(), Error> {
+        if token != self.token() {
+            return Err(Error::Refused("The mode changed. Refresh before trying again.".into()));
+        }
+        Ok(())
+    }
+
     /// Returns the connected mouse, connecting first if needed.
     pub fn mouse(&mut self) -> Result<&mut Mouse<Box<dyn Transport>>, Error> {
         self.connect()?;
@@ -91,12 +103,32 @@ impl Session {
         }
     }
 
+    /// Retain the same software session for re-arming if launch fails.
+    fn prepare_update(&mut self) -> Result<(), Error> {
+        // A previous switch-off may itself have failed during handback. Only a
+        // process that has never controlled the mouse can skip verification.
+        if self.soft.is_none() && self.onboard_session == 0 {
+            return Ok(());
+        }
+        let (mouse, soft) = self.parts()?;
+        if let Some(soft) = soft {
+            if soft.armed || (soft.ever_armed() && mouse.mode()? == Mode::Host) {
+                soft.disarm(mouse)?;
+            }
+        }
+        if mouse.mode()? != Mode::Onboard {
+            return Err(Error::Refused("the mouse didn't confirm onboard mode".into()));
+        }
+        Ok(())
+    }
+
     /// Takes software mode out of the session, giving the mouse back first.
     pub fn stop_software(&mut self) -> Result<(), Error> {
         let Some(mut soft) = self.soft.take() else {
             self.end_watch();
             return Ok(());
         };
+        self.onboard_session = crate::software::next_session(false);
         // Disarming stops the spy: watching starts it again on its next tick.
         if let Some(w) = self.watch.as_mut() {
             w.spying = false;
@@ -119,8 +151,8 @@ impl Session {
                     let _ = m.hidpp.drain();
                     match m.mode() {
                         Ok(Mode::Host) => result = soft.disarm(&mut m),
-                        Ok(_) if dropped => result = Ok(()),
-                        Ok(_) => {}
+                        Ok(Mode::Onboard) => result = Ok(()),
+                        Ok(_) => result = Err(Error::Refused("the mouse reported an unknown mode".into())),
                         // Can't tell whether it's still diverted: not a confirmed handback.
                         Err(e) => result = Err(e),
                     }
@@ -332,7 +364,7 @@ impl Worker {
             .name("g502-usb".into())
             .spawn(move || {
                 let watch = watch.map(|emit| Watch { emit, spying: false, held: 0, next_try: Instant::now() });
-                let mut session = Session { open, mouse: None, soft, note, wake, wakes: false, stop: false, watch };
+                let mut session = Session { onboard_session: 0, open, mouse: None, soft, note, wake, wakes: false, stop: false, watch };
                 // Arm straight away, so the page's first questions see software mode.
                 if catch_unwind(AssertUnwindSafe(|| session.tick())).is_err() {
                     session.disconnect();
@@ -389,22 +421,8 @@ impl Worker {
             .map_err(|_| Error::Connection("the USB worker stopped mid-job".into()))?
     }
 
-    /// Software mode on: runs `soft_f` on the app's own settings, with the mouse only if
-    /// it's already connected (so edits work while it's unplugged). Off: `mouse_f` with a
-    /// connected mouse.
-    pub async fn soft_or_mouse<R, S, M>(&self, soft_f: S, mouse_f: M) -> Result<R, Error>
-    where
-        R: Send + 'static,
-        S: FnOnce(&mut Soft, Option<&mut Connected>) -> Result<R, Error> + Send + 'static,
-        M: FnOnce(&mut Connected) -> Result<R, Error> + Send + 'static,
-    {
-        self.soft_or_mouse_in(None, soft_f, mouse_f).await
-    }
-
-    /// `soft_or_mouse` for a change the page made: refused, with nothing written, when
-    /// `session` (the software-mode run the page loaded, 0 for off) isn't the current one,
-    /// so an edit can't land in the other mode's profiles after a switch from the tray.
-    pub async fn soft_or_mouse_in<R, S, M>(&self, session: Option<u64>, soft_f: S, mouse_f: M) -> Result<R, Error>
+    /// Check the page's destination inside the same worker job as the operation.
+    pub async fn soft_or_mouse_in<R, S, M>(&self, session: u64, soft_f: S, mouse_f: M) -> Result<R, Error>
     where
         R: Send + 'static,
         S: FnOnce(&mut Soft, Option<&mut Connected>) -> Result<R, Error> + Send + 'static,
@@ -412,15 +430,10 @@ impl Worker {
     {
         let (reply, answer) = tokio::sync::oneshot::channel();
         self.send(Box::new(move |s| {
-            let now = s.soft.as_ref().map_or(0, |x| x.session);
-            let result = match (session, s.soft.as_mut()) {
-                (Some(wanted), _) if wanted != now => Err(Error::Refused(
-                    "software mode was switched while this change was waiting, so it wasn't saved. Make it again"
-                        .into(),
-                )),
-                (_, Some(soft)) => soft_f(soft, s.mouse.as_mut()),
-                (_, None) => with_mouse(s, |m, _| mouse_f(m)),
-            };
+            let result = s.check_session(session).and_then(|()| match s.soft.as_mut() {
+                Some(soft) => soft_f(soft, s.mouse.as_mut()),
+                None => with_mouse(s, |m, _| mouse_f(m)),
+            });
             let _ = reply.send(result);
         }))?;
         answer
@@ -441,6 +454,42 @@ impl Worker {
         answer
             .await
             .map_err(|_| Error::Connection("the USB worker stopped mid-job".into()))?
+    }
+
+    /// A zero-capacity channel requires the caller to still be waiting at handback.
+    /// A timed-out job can never run the installer later.
+    pub fn install_after_handback(
+        &self,
+        timeout: Duration,
+        launch: impl FnOnce() -> Result<(), String> + Send + 'static,
+    ) -> Result<(), String> {
+        let (ready, wait) = mpsc::sync_channel(0);
+        let (done, result) = mpsc::channel();
+        let deadline = Instant::now() + timeout;
+        self.send(Box::new(move |s| {
+            if Instant::now() >= deadline {
+                return;
+            }
+            if let Err(e) = s.prepare_update() {
+                if e.drops_connection() {
+                    s.disconnect();
+                }
+                let _ = ready.send(Err(e.to_string()));
+                return;
+            }
+            if ready.send(Ok(())).is_err() {
+                return;
+            }
+            let launched = launch();
+            if launched.is_ok() {
+                s.stop = true;
+            }
+            let _ = done.send(launched);
+        })).map_err(|e| e.to_string())?;
+        wait.recv_timeout(timeout)
+            .unwrap_or_else(|_| Err("the mouse didn't answer in time".into()))
+            .map_err(|e| format!("Couldn't confirm onboard control ({e}). The update was cancelled. Reconnect the mouse and try again."))?;
+        result.recv().map_err(|_| "The update worker stopped.".to_string())?
     }
 
     /// Like `session`, but blocking, for shutdown. Gives up after `timeout`.

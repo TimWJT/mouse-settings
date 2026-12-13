@@ -79,11 +79,11 @@ impl App {
     }
 
     /// The backups of the mode in use, which are the ones listed and restored.
-    fn backup_dir(&self) -> PathBuf {
-        if self.software_on.load(Ordering::SeqCst) {
+    fn backup_dir(&self, session: u64) -> PathBuf {
+        if session % 2 == 1 {
             soft_backups(&self.backups)
         } else {
-            self.backups.clone()
+            self.backups.join("onboard")
         }
     }
 }
@@ -129,10 +129,10 @@ async fn mouse_info(app: State<'_, App>) -> Result<MouseInfo, String> {
 }
 
 #[tauri::command]
-async fn read_profile(app: State<'_, App>, address: u16) -> Result<ProfileView, String> {
+async fn read_profile(app: State<'_, App>, address: u16, session: u64) -> Result<ProfileView, String> {
     let image = app
         .worker
-        .soft_or_mouse(move |s, _| s.read_profile(address), move |m| m.read_profile(address))
+        .soft_or_mouse_in(session, move |s, _| s.read_profile(address), move |m| m.read_profile(address))
         .await?;
     Ok(view(address, image))
 }
@@ -143,9 +143,9 @@ async fn save_profile(
     address: u16,
     base: Settings,
     settings: Settings,
-    session: Option<u64>,
+    session: u64,
 ) -> Result<WriteReport, String> {
-    let dir = app.backups.clone();
+    let dir = app.backup_dir(session);
     Ok(app
         .worker
         .soft_or_mouse_in(
@@ -166,23 +166,23 @@ async fn save_profile(
 }
 
 #[tauri::command]
-async fn set_onboard_mode(app: State<'_, App>, onboard: bool) -> Result<(), String> {
+async fn set_onboard_mode(app: State<'_, App>, onboard: bool, session: u64) -> Result<(), String> {
     Ok(app
         .worker
-        .run_with(move |m, soft| match soft {
-            Some(_) => Err(Error::Refused(
-                "software mode is on, so the app controls the mouse while it runs. Turn software mode off first".into(),
-            )),
-            None => m.set_mode(onboard),
-        })
+        .soft_or_mouse_in(
+            session,
+            |_, _| Err(Error::Refused("Turn software mode off first".into())),
+            move |m| m.set_mode(onboard),
+        )
         .await?)
 }
 
 #[tauri::command]
-async fn set_current_profile(app: State<'_, App>, address: u16) -> Result<(), String> {
+async fn set_current_profile(app: State<'_, App>, address: u16, session: u64) -> Result<(), String> {
     Ok(app
         .worker
-        .soft_or_mouse(
+        .soft_or_mouse_in(
+            session,
             move |s, m| {
                 s.set_active(address)?;
                 if let Some(m) = m {
@@ -198,11 +198,11 @@ async fn set_current_profile(app: State<'_, App>, address: u16) -> Result<(), St
 /// Backs up every profile in use (onboard: from the mouse; software mode: the app's own).
 /// Returns the backup files.
 #[tauri::command]
-async fn backup_all_profiles(app: State<'_, App>) -> Result<Vec<String>, String> {
-    let dir = app.backups.clone();
+async fn backup_all_profiles(app: State<'_, App>, session: u64) -> Result<Vec<String>, String> {
+    let dir = app.backup_dir(session);
     Ok(app
         .worker
-        .soft_or_mouse(|s, _| s.backup_all(), move |m| m.backup_all(|a, image| backup::save(&dir, a, image)))
+        .soft_or_mouse_in(session, |s, _| s.backup_all(), move |m| m.backup_all(|a, image| backup::save(&dir, a, image)))
         .await?)
 }
 
@@ -238,16 +238,26 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn list_backups(app: State<'_, App>) -> Vec<backup::BackupEntry> {
-    backup::list(&app.backup_dir())
+fn list_backups(app: State<'_, App>, session: u64) -> Vec<backup::BackupEntry> {
+    let mut entries = backup::list(&app.backup_dir(session));
+    entries.extend(backup::list(&app.backups).into_iter().map(|mut entry| {
+        entry.file = format!("legacy-{}", entry.file);
+        entry
+    }));
+    entries
 }
 
 /// Onboard mode: writes the backup back to the mouse. Software mode: loads it into the
 /// app's profile with the same number.
 #[tauri::command]
-async fn restore_backup(app: State<'_, App>, file: String, session: Option<u64>) -> Result<WriteReport, String> {
-    let dir = app.backups.clone();
-    let (address, image) = backup::load(&app.backup_dir(), &file)?;
+async fn restore_backup(app: State<'_, App>, file: String, session: u64) -> Result<WriteReport, String> {
+    let dir = app.backup_dir(session);
+    let legacy = file.strip_prefix("legacy-");
+    let (address, image) = match legacy {
+        Some(name) => backup::load(&app.backups, name)?,
+        None => backup::load(&dir, &file)?,
+    };
+    let import = legacy.is_some();
     Ok(app
         .worker
         .soft_or_mouse_in(
@@ -259,7 +269,19 @@ async fn restore_backup(app: State<'_, App>, file: String, session: Option<u64>)
                 }
                 Ok(report)
             },
-            move |m| m.restore_profile(address, &image, |old| backup::save(&dir, address, old)),
+            move |m| {
+                let save = |old: &profile::ProfileImage| backup::save(&dir, address, old);
+                if import {
+                    // Mixed-origin files may contain software-only bytes. Merge known settings.
+                    let base = m.read_profile(address)?.settings();
+                    let (wanted, kept) = profile::keep_macro_buttons(&base, &image.settings());
+                    let mut report = m.save_settings(address, &base, &wanted, save)?;
+                    report.kept_macro_buttons = kept;
+                    Ok(report)
+                } else {
+                    m.restore_profile(address, &image, save)
+                }
+            },
         )
         .await?)
 }
@@ -267,17 +289,17 @@ async fn restore_backup(app: State<'_, App>, file: String, session: Option<u64>)
 /// Macros (onboard: those this app saved on the mouse, `id` = sector; software mode: the
 /// app's own). Bind a button to one with `{ kind: "macro", sector: id, offset }`.
 #[tauri::command]
-async fn list_macros(app: State<'_, App>) -> Result<Vec<Macro>, String> {
+async fn list_macros(app: State<'_, App>, session: u64) -> Result<Vec<Macro>, String> {
     Ok(app
         .worker
-        .soft_or_mouse(|s, _| Ok(s.list_macros()), |m| m.list_macros())
+        .soft_or_mouse_in(session, |s, _| Ok(s.list_macros()), |m| m.list_macros())
         .await?)
 }
 
 /// Saves `macroDef` (`id: null` for a new one) and returns it as stored, with its `id`.
 #[tauri::command]
-async fn save_macro(app: State<'_, App>, macro_def: Macro, session: Option<u64>) -> Result<Macro, String> {
-    let dir = app.backups.clone();
+async fn save_macro(app: State<'_, App>, macro_def: Macro, session: u64) -> Result<Macro, String> {
+    let dir = app.backup_dir(session);
     Ok(app
         .worker
         .soft_or_mouse_in(
@@ -294,8 +316,8 @@ async fn save_macro(app: State<'_, App>, macro_def: Macro, session: Option<u64>)
 /// Erases the macro `id` and returns the backup file of what was erased (for Undo).
 /// Refused while a button still runs it.
 #[tauri::command]
-async fn delete_macro(app: State<'_, App>, id: u16, session: Option<u64>) -> Result<Option<String>, String> {
-    let dir = app.backups.clone();
+async fn delete_macro(app: State<'_, App>, id: u16, session: u64) -> Result<Option<String>, String> {
+    let dir = app.backup_dir(session);
     Ok(app
         .worker
         .soft_or_mouse_in(
@@ -307,15 +329,23 @@ async fn delete_macro(app: State<'_, App>, id: u16, session: Option<u64>) -> Res
 }
 
 #[tauri::command]
-fn list_macro_backups(app: State<'_, App>) -> Vec<backup::MacroBackupEntry> {
-    backup::list_macros(&app.backup_dir())
+fn list_macro_backups(app: State<'_, App>, session: u64) -> Vec<backup::MacroBackupEntry> {
+    let mut entries = backup::list_macros(&app.backup_dir(session));
+    entries.extend(backup::list_macros(&app.backups).into_iter().map(|mut entry| {
+        entry.file = format!("legacy-{}", entry.file);
+        entry
+    }));
+    entries
 }
 
 /// Puts a macro backup back (onboard: into its sector, whose current bytes are backed up first).
 #[tauri::command]
-async fn restore_macro_backup(app: State<'_, App>, file: String, session: Option<u64>) -> Result<(), String> {
-    let dir = app.backups.clone();
-    let (sector, bytes) = backup::load_macro(&app.backup_dir(), &file)?;
+async fn restore_macro_backup(app: State<'_, App>, file: String, session: u64) -> Result<(), String> {
+    let dir = app.backup_dir(session);
+    let (sector, bytes) = match file.strip_prefix("legacy-") {
+        Some(name) => backup::load_macro(&app.backups, name)?,
+        None => backup::load_macro(&dir, &file)?,
+    };
     Ok(app
         .worker
         .soft_or_mouse_in(
@@ -341,18 +371,21 @@ fn status_of(s: &Session) -> Status {
         armed: false,
         last_error: s.note.clone(),
         supported: cfg!(windows),
-        session: 0,
+        session: s.token(),
     })
 }
 
 /// Turns software mode on or off (off gives the mouse back to its onboard profiles).
 #[tauri::command]
-async fn set_software_mode(app: State<'_, App>, handle: AppHandle, enabled: bool) -> Result<Status, String> {
+async fn set_software_mode(app: State<'_, App>, handle: AppHandle, enabled: bool, session: u64) -> Result<Status, String> {
     let soft = match enabled.then(|| Store::load(&app.store_path)).transpose() {
         Ok(store) => store.map(|s| app.new_soft(s)),
         Err(e) => return Err(e.to_string()),
     };
-    let status = match app.worker.session(move |s| switch_software(s, soft)).await {
+    let status = match app.worker.session(move |s| {
+        s.check_session(session)?;
+        switch_software(s, soft)
+    }).await {
         Ok(st) => st,
         Err(e) => {
             // Software mode may have ended anyway (say, the mouse couldn't be handed back):
@@ -396,10 +429,11 @@ fn switch_software(s: &mut Session, soft: Option<Soft>) -> Result<Status, Error>
 
 /// Software mode: how many of the app's profiles 1–5 are in use.
 #[tauri::command]
-async fn set_profile_count(app: State<'_, App>, count: u8) -> Result<(), String> {
+async fn set_profile_count(app: State<'_, App>, count: u8, session: u64) -> Result<(), String> {
     Ok(app
         .worker
-        .soft_or_mouse(
+        .soft_or_mouse_in(
+            session,
             move |s, m| {
                 s.set_profile_count(count)?;
                 if let Some(m) = m {
@@ -482,8 +516,7 @@ static HIDES: AtomicU64 = AtomicU64::new(0);
 
 /// Close or quit, after the page saved its edits. The page gets `close-requested`
 /// `{ quit }` and answers with `close_ack` at once, then `allow_close` (or nothing, if it
-/// kept the window open to ask). A page that doesn't answer within 4 s (no window, or
-/// stuck) isn't waited for.
+/// kept the window open to ask). A silent page may have unsaved work.
 fn ask_page_to_close(app: &AppHandle, quit: bool) {
     let state = app.state::<App>();
     if app.get_webview_window("main").is_none() {
@@ -499,7 +532,12 @@ fn ask_page_to_close(app: &AppHandle, quit: bool) {
         let state = app.state::<App>();
         if state.close_asked.compare_exchange(ask, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
             let handle = app.clone();
-            let _ = app.run_on_main_thread(move || close_now(&handle, quit));
+            let _ = app.run_on_main_thread(move || {
+                show_window(&handle);
+                let _ = handle.emit("app-error", serde_json::json!({
+                    "message": "Couldn't confirm your changes were saved. Try closing again."
+                }));
+            });
         }
     });
 }
@@ -755,37 +793,7 @@ fn install_update_now(app: &AppHandle, version: &str) -> Result<(), String> {
     let state = app.state::<App>();
     // Give the mouse back before the installer closes the app, so it's never left diverted.
     // If that isn't confirmed, don't update: the app keeps running and keeps the mouse working.
-    let handback = match state.worker.session_blocking(Duration::from_secs(3), |s| s.stop_software()) {
-        Some(Ok(())) => Ok(()),
-        Some(Err(e)) => Err(e.to_string()),
-        None => Err("the mouse didn't answer in time".to_string()),
-    };
-    let result = handback
-        .map_err(|why| {
-            format!(
-                "Couldn't give the mouse back before updating ({why}), so the update wasn't installed. Try again. If it keeps happening, unplug and replug the mouse first."
-            )
-        })
-        .and_then(|()| update::run_installer(&path));
-    if let Err(e) = result {
-        // Software mode is still on in the settings file: take the mouse again.
-        if state.software_on.load(Ordering::SeqCst) {
-            if let Ok(store) = Store::load(&state.store_path) {
-                let soft = state.new_soft(store);
-                let status = state.worker.session_blocking(Duration::from_secs(3), move |s| {
-                    if s.soft.is_none() {
-                        s.soft = Some(soft);
-                    }
-                    status_of(s)
-                });
-                // A new software-mode run: the page reloads, so its edits go to this one.
-                if let Some(status) = status {
-                    let _ = app.emit("software-status", serde_json::json!(status));
-                }
-            }
-        }
-        return Err(e);
-    }
+    state.worker.install_after_handback(Duration::from_secs(3), move || update::run_installer(&path))?;
     app.exit(0);
     Ok(())
 }
