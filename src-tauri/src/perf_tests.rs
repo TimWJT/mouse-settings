@@ -129,6 +129,11 @@ fn perf_find_mouse() {
         let _ = crate::hidpp::transport::g502_plugged_in();
     }
     let quick = t.elapsed().as_secs_f64() * 100.0;
+    // The path is known now: a reconnect skips the device list.
+    let t = Instant::now();
+    let again = crate::hidpp::transport::open_g502().is_ok();
+    let reopen = t.elapsed().as_secs_f64() * 1000.0;
+    eprintln!("reconnect (known path) {reopen:.1} ms, opened: {again}");
     eprintln!("plugged-in check {quick:.2} ms (says {:?}); full open {open:.1} ms", crate::hidpp::transport::g502_plugged_in());
 }
 
@@ -192,6 +197,33 @@ fn perf_real_worker() {
     }
 }
 
+/// Software mode in control: what opening the page costs (info, macros, profile).
+#[test]
+fn perf_software_page_load() {
+    use std::sync::Arc;
+    let dir = std::env::temp_dir().join(format!("ms-perf-page-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut soft = crate::software::Soft::new(
+        dir.join("software.json"),
+        dir.join("backups"),
+        crate::software::Store::default(),
+        Arc::new(crate::input::NoInput),
+        Arc::new(|_: &str, _| {}),
+    );
+    let mut m = real_like();
+    soft.arm(&mut m).unwrap();
+    m.fixed_info().unwrap(); // the worker does this right after arming
+    trips(&mut m);
+    let mut info = m.fixed_info().unwrap();
+    soft.overlay(&mut info);
+    soft.list_macros();
+    soft.read_profile(info.current_profile).unwrap();
+    let page = trips(&mut m);
+    eprintln!("round trips: software-mode page load {page} (was 5 before 2026-12-13)");
+    assert_eq!(page, 0, "opening the page in software mode should need no USB");
+    assert!(!info.slots.is_empty() && info.current_profile != 0, "software mode fills in profiles");
+}
+
 #[test]
 fn perf_arm() {
     use std::sync::Arc;
@@ -212,4 +244,40 @@ fn perf_arm() {
     soft.arm(&mut m).unwrap();
     let again = trips(&mut m);
     eprintln!("round trips: first arm (copies the mouse) {first}, give back {disarm}, re-arm {again}");
+}
+
+/// Real mouse, software mode in control: what the page's info request costs now (fixed
+/// facts only) and before (the full info). Close the app first.
+/// `cargo test perf_real_page_info -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn perf_real_page_info() {
+    use std::sync::Arc;
+    use std::time::Instant;
+    let dir = std::env::temp_dir().join(format!("ms-perf-info-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut soft = crate::software::Soft::new(
+        dir.join("software.json"),
+        dir.join("backups"),
+        crate::software::Store::default(),
+        Arc::new(crate::input::NoInput),
+        Arc::new(|_: &str, _| {}),
+    );
+    let mut m = Mouse::new(crate::hidpp::transport::open_g502().unwrap());
+    soft.arm(&mut m).unwrap();
+    m.fixed_info().unwrap();
+    let time = |m: &mut Mouse<Box<dyn Transport>>, full: bool| {
+        let t = Instant::now();
+        for _ in 0..20 {
+            let mut info = if full { m.info().unwrap() } else { m.fixed_info().unwrap() };
+            soft.overlay(&mut info);
+            soft.list_macros();
+            soft.read_profile(info.current_profile).unwrap();
+        }
+        t.elapsed().as_secs_f64() * 1000.0 / 20.0
+    };
+    let before = time(&mut m, true);
+    let now = time(&mut m, false);
+    soft.disarm(&mut m).unwrap();
+    eprintln!("page open in software mode: before {before:.2} ms, now {now:.3} ms ({:.0}x)", before / now);
 }

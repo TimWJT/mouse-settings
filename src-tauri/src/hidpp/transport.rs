@@ -52,7 +52,20 @@ pub fn open_g502() -> Result<Box<dyn Transport>, Error> {
         return Err(Error::NotFound("Plug in the mouse with its USB cable, then press Refresh.".into()));
     }
 
-    let api = HidApi::new().map_err(|e| Error::NotFound(format!("USB HID is unavailable: {e}")))?;
+    let mut hid = HID.lock().unwrap_or_else(|e| e.into_inner());
+    // Reconnecting (replug, wake from sleep, Refresh after an error): open the interface
+    // found last time directly, skipping the ~40-80 ms list of every USB device.
+    if let Some((api, Some(path))) = hid.as_ref() {
+        if let Ok(t) = open_path(api, path) {
+            return Ok(t);
+        }
+    }
+    match hid.as_mut() {
+        Some((api, _)) => api.refresh_devices(),
+        None => HidApi::new().map(|api| *hid = Some((api, None))),
+    }
+    .map_err(|e| Error::NotFound(format!("USB HID is unavailable: {e}")))?;
+    let (api, last) = hid.as_mut().expect("set above");
     let info = api
         .device_list()
         .find(|d| {
@@ -70,14 +83,25 @@ pub fn open_g502() -> Result<Box<dyn Transport>, Error> {
             }
             Error::NotFound("Plug in the mouse with its USB cable, then press Refresh.".into())
         })?;
-    let device = info
-        .open_device(&api)
+    let path = info.path().to_owned();
+    let t = open_path(api, &path)
         .map_err(|e| Error::NotFound(format!("Found the mouse but couldn't open it ({e}). {OPEN_HINT}")))?;
+    *last = Some(path);
+    Ok(t)
+}
+
+/// One HID library handle for the app's life (it can only be set up once without a device
+/// list), and the mouse's interface path from the last full search.
+static HID: std::sync::Mutex<Option<(hidapi::HidApi, Option<std::ffi::CString>)>> = std::sync::Mutex::new(None);
+
+/// Opens an interface path directly (no device list).
+fn open_path(api: &hidapi::HidApi, path: &std::ffi::CStr) -> Result<Box<dyn Transport>, hidapi::HidError> {
+    let device = api.open_path(path)?;
     // Windows: a second handle to the same interface gets its own copy of every input
     // report. A thread reads it and hands reports over the moment they arrive, so the
     // USB worker can sleep until there's something to do instead of polling.
     #[cfg(windows)]
-    if let Ok(reader) = info.open_device(&api) {
+    if let Ok(reader) = api.open_path(path) {
         return Ok(Box::new(ThreadedTransport::new(device, reader)));
     }
     Ok(Box::new(HidapiTransport { device }))

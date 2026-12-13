@@ -144,6 +144,12 @@ impl<T: Transport> Hidpp<T> {
         self.request(feature, index, function, params)
     }
 
+    /// Queues a notification as if the mouse had just sent it (real-mouse button tests).
+    #[cfg(test)]
+    pub fn push_event(&mut self, r: Report) {
+        self.events.push_back(r);
+    }
+
     #[cfg(test)]
     pub fn transport_mut(&mut self) -> &mut T {
         &mut self.transport

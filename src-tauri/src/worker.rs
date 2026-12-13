@@ -121,6 +121,11 @@ impl Session {
             let soft = soft.expect("software mode is on");
             m.hidpp.drain()?;
             let armed = soft.arm(m);
+            if armed.is_ok() {
+                // Read the fixed facts now, in the background, so opening the page later
+                // needs no USB round trips.
+                let _ = m.fixed_info();
+            }
             // Half-armed (say, a feature refused): give the mouse back to its onboard
             // profiles rather than leave its DPI buttons dead. Retried later.
             if matches!(&armed, Err(e) if !e.drops_connection()) {

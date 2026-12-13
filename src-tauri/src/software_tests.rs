@@ -485,3 +485,177 @@ fn real_macros_type_and_let_go() {
         assert_eq!(unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000, 0, "key {vk:#x} stuck");
     }
 }
+
+/// The real G502 (close the app first): the five checks that used to need hands. Each
+/// "press" is the exact button-spy report the mouse sends (bit n = button slot n, as seen
+/// from real presses on 2026-12-08), fed through software mode's real button logic, and
+/// the result is read back from the mouse itself. Uses a temporary settings file seeded
+/// from the mouse's own profiles, and gives the mouse back at the end.
+/// `cargo test real_hand_checks -- --ignored --nocapture --test-threads=1`
+#[test]
+#[ignore]
+fn real_hand_checks() {
+    use crate::live::{FEATURE_DPI, FEATURE_SPY};
+    use std::time::Instant;
+
+    type Real = Mouse<Box<dyn crate::hidpp::Transport>>;
+    let dir = temp_dir();
+    let sink = Arc::new(Recorder::default());
+    let events = Arc::new(Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+    let ev = events.clone();
+    let mut soft = Soft::new(
+        dir.join("software.json"),
+        dir.join("backups"),
+        Store::default(),
+        sink.clone(),
+        Arc::new(move |n: &str, v| ev.lock().unwrap().push((n.to_string(), v))),
+    );
+    let mut m: Real = Mouse::new(crate::hidpp::transport::open_g502().expect("the G502 is plugged in"));
+    m.hidpp.drain().unwrap();
+    soft.arm(&mut m).expect("software mode takes control");
+    let spy = m.hidpp.cached_index(FEATURE_SPY).unwrap();
+
+    let press = |soft: &mut Soft, m: &mut Real, held: u16| -> f64 {
+        let mut r = [0u8; 20];
+        r[0] = 0x11;
+        r[1] = 0xFF;
+        r[2] = spy;
+        r[4..6].copy_from_slice(&held.to_be_bytes());
+        m.hidpp.push_event(r);
+        let t = Instant::now();
+        soft.tick(m, 0).unwrap();
+        t.elapsed().as_secs_f64() * 1000.0
+    };
+    let mouse_dpi = |m: &mut Real| {
+        let r = m.hidpp.call(FEATURE_DPI, 2, &[0]).unwrap();
+        u16::from_be_bytes([r[1], r[2]])
+    };
+    let settings = |soft: &Soft| soft.read_profile(soft.store.active).unwrap().settings();
+    let edit = |soft: &mut Soft, m: &mut Real, f: &dyn Fn(&mut Settings)| {
+        let base = settings(soft);
+        let mut s = base.clone();
+        f(&mut s);
+        soft.save_profile(soft.store.active, &base, &s).unwrap();
+        soft.apply_quietly(m);
+        assert_eq!(soft.last_error.as_deref(), None, "the mouse accepted the change");
+    };
+    // The slot your own profile gives `action`, or a spare slot bound to it for the test.
+    let slot_for = |soft: &mut Soft, m: &mut Real, action: u8, spare: usize| -> usize {
+        let s = settings(soft);
+        if let Some(i) = s.buttons.iter().position(|b| *b == Binding::Special { action }) {
+            return i;
+        }
+        edit(soft, m, &|s| s.buttons[spare] = Binding::Special { action });
+        spare
+    };
+    let flashes = |events: &Mutex<Vec<(String, serde_json::Value)>>| {
+        events.lock().unwrap().iter().filter(|(n, _)| n == "mouse-button-pressed").count()
+    };
+
+    // 1. DPI up / down / Sniper (DPI Shift).
+    let s = settings(&soft);
+    let stages = s.dpi_stages.clone();
+    let up = slot_for(&mut soft, &mut m, crate::engine::special::DPI_UP, 6);
+    let down = slot_for(&mut soft, &mut m, crate::engine::special::DPI_DOWN, 7);
+    let shift = slot_for(&mut soft, &mut m, crate::engine::special::DPI_SHIFT, 5);
+    let start = mouse_dpi(&mut m);
+    let lat = press(&mut soft, &mut m, 1 << down);
+    press(&mut soft, &mut m, 0);
+    let lowest = mouse_dpi(&mut m);
+    for _ in 0..stages.len() {
+        press(&mut soft, &mut m, 1 << down);
+        press(&mut soft, &mut m, 0);
+    }
+    assert_eq!(mouse_dpi(&mut m), stages[0], "DPI down reaches the lowest stage");
+    press(&mut soft, &mut m, 1 << up);
+    press(&mut soft, &mut m, 0);
+    let after_up = mouse_dpi(&mut m);
+    if stages.len() > 1 {
+        assert_eq!(after_up, stages[1], "DPI up goes one stage up");
+    }
+    press(&mut soft, &mut m, 1 << shift);
+    let held = mouse_dpi(&mut m);
+    press(&mut soft, &mut m, 0);
+    let released = mouse_dpi(&mut m);
+    assert_eq!(held, stages[s.shift_stage as usize], "Sniper held: the shift DPI");
+    assert_eq!(released, after_up, "Sniper let go: back to where it was");
+    eprintln!(
+        "1. DPI: start {start}, down {lowest}, lowest {}, up {after_up}, sniper held {held}, let go {released} \
+         (slots up {up} down {down} sniper {shift}; one press handled in {lat:.2} ms)",
+        stages[0]
+    );
+
+    // 2. A G8-style macro in each mode (slot 7 = G8 on the G502's map).
+    let typed = |soft: &mut Soft, m: &mut Real, mode: MacroMode| {
+        let mut mac = ctrl_c();
+        mac.mode = mode;
+        mac.name = format!("{mode:?}");
+        let id = soft.save_macro(&mac).unwrap().id.unwrap();
+        edit(soft, m, &|s| s.buttons[7] = Binding::Macro { sector: id, offset: 0x30 });
+        sink.take();
+        press(soft, m, 1 << 7);
+        std::thread::sleep(Duration::from_millis(250));
+        press(soft, m, 0);
+        std::thread::sleep(Duration::from_millis(250));
+        let during_release = sink.take().len();
+        if mode == MacroMode::Toggle {
+            press(soft, m, 1 << 7);
+            press(soft, m, 0);
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let all = during_release + sink.take().len();
+        std::thread::sleep(Duration::from_millis(200));
+        let after = sink.take().len();
+        edit(soft, m, &|s| s.buttons[7] = Binding::Disabled);
+        soft.delete_macro(id).unwrap();
+        (all, after)
+    };
+    let (once, once_after) = typed(&mut soft, &mut m, MacroMode::Once);
+    let (hold, hold_after) = typed(&mut soft, &mut m, MacroMode::Hold);
+    let (toggle, toggle_after) = typed(&mut soft, &mut m, MacroMode::Toggle);
+    assert_eq!(once, 4, "No Repeat: Ctrl+C typed once (4 key events)");
+    assert!(hold > 4 && hold % 4 == 0, "While Holding: repeated while held, {hold} events");
+    assert!(toggle > hold, "Toggle: kept going after release until pressed again");
+    assert_eq!((once_after, hold_after, toggle_after), (0, 0, 0), "every macro stopped");
+    eprintln!("2. Macros on G8: No Repeat {once} key events, While Holding {hold}, Toggle {toggle}; all stopped");
+
+    // 3. Lighting: the mouse takes a new colour on both zones (it can't report colours back).
+    let old_light = settings(&soft).lighting.clone();
+    edit(&mut soft, &mut m, &|s| {
+        for l in s.lighting.iter_mut() {
+            *l = Lighting::Fixed { color: [0, 120, 255] };
+        }
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    edit(&mut soft, &mut m, &|s| s.lighting = old_light.clone());
+    eprintln!("3. Lighting: both zones accepted blue and then your own colours (how it looks still needs eyes)");
+
+    // 4. G9 profile button.
+    let g9 = slot_for(&mut soft, &mut m, crate::engine::special::PROFILE_CYCLE, 8);
+    let first = soft.store.active;
+    let count = soft.store.profile_count;
+    press(&mut soft, &mut m, 1 << g9);
+    press(&mut soft, &mut m, 0);
+    let second = soft.store.active;
+    let want = settings(&soft);
+    let dpi_now = mouse_dpi(&mut m);
+    if count > 1 {
+        assert_ne!(first, second, "G9 moved to the next profile");
+    }
+    assert_eq!(dpi_now, want.dpi_stages[want.default_stage as usize], "the new profile's DPI is on the mouse");
+    for _ in 1..count {
+        press(&mut soft, &mut m, 1 << g9);
+        press(&mut soft, &mut m, 0);
+    }
+    assert_eq!(soft.store.active, first, "cycling round comes back to the first profile");
+    eprintln!("4. G9 (slot {g9}): profile {first} -> {second} (mouse at {dpi_now} DPI) -> back to {first} after {count} presses");
+
+    // 5. Button flash: every press told the page.
+    let n = flashes(&events);
+    assert!(n >= 10, "the page heard every press ({n})");
+    eprintln!("5. Button flash: the page was sent {n} button-pressed events");
+
+    soft.disarm(&mut m).unwrap();
+    assert_eq!(m.mode().unwrap(), Mode::Onboard, "mouse handed back");
+    eprintln!("Mouse handed back to its onboard profiles.");
+}

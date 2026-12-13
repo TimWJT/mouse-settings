@@ -94,7 +94,12 @@ async fn mouse_info(app: State<'_, App>) -> Result<MouseInfo, String> {
     Ok(app
         .worker
         .run_with(|m, soft| {
-            let mut info = m.info()?;
+            // Software mode in control: profiles and mode are the app's own, so only the
+            // fixed facts come from the mouse (cached: no USB round trips).
+            let mut info = match soft.as_deref() {
+                Some(s) if s.armed && s.seeded() => m.fixed_info()?,
+                _ => m.info()?,
+            };
             if let Some(s) = soft {
                 s.overlay(&mut info);
             }

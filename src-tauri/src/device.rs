@@ -251,21 +251,32 @@ impl<T: Transport> Mouse<T> {
     }
 
     pub fn info(&mut self) -> Result<MouseInfo, Error> {
+        let mut info = self.fixed_info()?;
+        let sector_size = info.description.sector_size as usize;
+        info.slots = if sector_size == PROFILE_LEN {
+            self.quick_directory()?
+        } else {
+            parse_directory(&self.read_sector(DIRECTORY_SECTOR, sector_size)?)
+        };
+        info.mode = self.mode()?;
+        info.current_profile = self.current_profile()?;
+        Ok(info)
+    }
+
+    /// The part of `info` that can't change while connected (read once per connection, so
+    /// usually no USB at all). Mode, slots and current profile are left blank: software
+    /// mode fills them in from its own settings.
+    pub fn fixed_info(&mut self) -> Result<MouseInfo, Error> {
         // Protocol first: it's the cheapest proof the connection works.
         let protocol = self.protocol_version()?;
         let description = self.description()?;
-        let slots = if description.sector_size as usize == PROFILE_LEN {
-            self.quick_directory()?
-        } else {
-            parse_directory(&self.read_sector(DIRECTORY_SECTOR, description.sector_size as usize)?)
-        };
         Ok(MouseInfo {
             name: self.cached_name(),
             firmware: self.cached_firmware(),
             protocol,
-            mode: self.mode()?,
-            slots,
-            current_profile: self.current_profile()?,
+            mode: Mode::Unknown,
+            slots: Vec::new(),
+            current_profile: 0,
             description,
         })
     }
