@@ -730,7 +730,7 @@ function studioMouseSvg() {
     [118, 64], [92, 64],
   ];
   return `
-  <svg viewBox="0 0 210 315" data-style="width:215px; height:auto; margin:0 auto; display:block; position:relative; z-index:5;" fill="none">
+  <svg viewBox="0 0 210 315" data-style="width:200px; height:auto; margin:0 auto; display:block; position:relative; z-index:5;" fill="none">
     <path d="M105 18 C73 18 54 36 50 68 L45 122 C37 132 27 148 27 170 C27 194 37 210 46 224 L50 248 C56 285 77 302 106 302 C138 302 158 282 164 242 L166 160 C166 108 164 72 158 46 C152 26 132 18 105 18 Z"
           fill="#1b1d23" stroke="rgba(255,255,255,0.18)" stroke-width="1.6"/>
     <path d="M102 21 C78 21 62 36 56 64 L53 122 L99 122 L99 21 Z" fill="#23262e" stroke="rgba(255,255,255,0.14)" stroke-width="1.2"/>
@@ -1438,6 +1438,7 @@ function render() {
           <rect x="115" y="40" width="26" height="52" rx="11" fill="#1c1f27"/>
         </svg>
         <span>Mouse Settings</span>
+        ${s.connected ? `<span class="save-status mono" data-style="color:${s.saveState === 'error' ? '#f87171' : s.saveState === 'saving' ? 'var(--a)' : 'var(--t3)'};"> ${s.saveState === 'saving' ? 'Saving…' : s.saveState === 'error' ? 'Error' : 'Saved'}</span>` : ''}
       </div>
       <div class="titlebar-controls">
         <button class="titlebar-btn" data-win-min title="Minimize" aria-label="Minimize">
@@ -1460,9 +1461,6 @@ function render() {
                 <span class="status-dot ${s.loading ? 'wait' : s.connected ? '' : 'off'}"></span>
                 <span>${esc(s.info?.name?.replace(' (sample)', '') || 'G502 HERO')}${isPreview ? ' · Sample' : ''}</span>
               </div>
-              <span class="save-status mono" data-style="color:${s.saveState === 'error' ? '#f87171' : s.saveState === 'saving' ? 'var(--a)' : 'var(--t3)'};">
-                ${s.saveState === 'saving' ? 'Saving…' : s.saveState === 'error' ? 'Error' : 'Saved'}
-              </span>
             </div>
             ${s.connected && s.info?.mode === 'software' ? `
               <div data-style="display:inline-flex; align-items:center; gap:6px; align-self:flex-start; margin-top:2px; padding:3px 8px; border-radius:7px; background:var(--a-soft); color:var(--a); font-size:11px; font-weight:600;">Controlled by this app</div>

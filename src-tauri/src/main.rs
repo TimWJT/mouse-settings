@@ -400,7 +400,24 @@ fn main_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
         return Some(w);
     }
     let config = app.config().app.windows.iter().find(|w| w.label == "main")?.clone();
-    tauri::WebviewWindowBuilder::from_config(app, &config).ok()?.build().ok()
+    let window = tauri::WebviewWindowBuilder::from_config(app, &config).ok()?.build().ok()?;
+    fit_on_screen(&window, config.width, config.height);
+    Some(window)
+}
+
+/// Shrinks the window to fit the screen it opened on (above the taskbar) if its usual
+/// size doesn't, and centres it there.
+fn fit_on_screen(window: &tauri::WebviewWindow, width: f64, height: f64) {
+    let Ok(Some(monitor)) = window.current_monitor().or_else(|_| window.primary_monitor()) else { return };
+    let scale = monitor.scale_factor();
+    let area = monitor.work_area();
+    let (aw, ah) = (area.size.width as f64 / scale, area.size.height as f64 / scale);
+    let w = width.min(aw - 24.0).max(720.0);
+    let h = height.min(ah - 24.0).max(560.0);
+    let _ = window.set_size(tauri::LogicalSize::new(w, h));
+    let x = area.position.x as f64 / scale + (aw - w) / 2.0;
+    let y = area.position.y as f64 / scale + (ah - h) / 2.0;
+    let _ = window.set_position(tauri::LogicalPosition::new(x, y));
 }
 
 fn show_window(app: &AppHandle) {
