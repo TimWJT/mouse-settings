@@ -707,6 +707,7 @@ fn a_live_setting_the_mouse_refused_is_sent_again_next_time() {
     r.edit(|s| s.report_rate_hz = Some(1000));
     assert_eq!(r.sim().dpi, 1600);
     assert_eq!(r.sim().zone_effects.iter().map(|z| z.0).collect::<Vec<_>>(), vec![1]);
+    assert_eq!(r.soft.last_error, None, "the old refusal is cleared once it went through");
 }
 
 #[test]
@@ -762,4 +763,49 @@ fn restoring_always_keeps_what_it_replaces() {
     s.dpi_stages[0] = 800;
     r.soft.restore_profile(1, &image.with_settings(&s).unwrap()).unwrap();
     assert_eq!(std::fs::read_dir(&backups).unwrap().count(), before + 1, "restore made its own restore point");
+}
+
+#[test]
+fn a_settings_file_with_a_bad_checksum_or_nothing_readable_is_kept_aside() {
+    let r = rig();
+    let path = r.dir.join("software.json");
+    let good = Store::load(&path).unwrap();
+    let aside = || std::fs::read_dir(&r.dir).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().contains(".bad-")).count();
+
+    // Right length, wrong checksum: treated as damaged, not loaded.
+    let mut store = good.clone();
+    let mut hex = store.profiles[&3].clone();
+    hex.replace_range(20..22, if &hex[20..22] == "00" { "01" } else { "00" });
+    store.profiles.insert(3, hex);
+    store.save(&path).unwrap();
+    let fixed = Store::load(&path).unwrap();
+    assert_eq!(fixed.profiles[&3], fixed.profiles[&1]);
+    assert!(fixed.load_note.unwrap().contains("Profile 3"));
+    assert_eq!(aside(), 1);
+
+    // Nothing readable: not saved over as a fresh start without keeping the original.
+    let mut store = good.clone();
+    for hex in store.profiles.values_mut() {
+        *hex = "zz".into();
+    }
+    store.save(&path).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100)); // a new time stamp for the copy
+    let fixed = Store::load(&path).unwrap();
+    assert!(fixed.profiles.is_empty() && fixed.profile_count == 0, "copied from the mouse again");
+    assert!(fixed.load_note.unwrap().contains("None of the profiles"));
+    assert_eq!(aside(), 2);
+}
+
+#[test]
+fn restoring_leaves_buttons_it_would_point_at_a_macro() {
+    let mut r = rig();
+    let image = r.soft.read_profile(1).unwrap();
+    let mut s = image.settings();
+    let before = s.buttons[5];
+    s.buttons[5] = Binding::Macro { sector: 9, offset: crate::macros::CODE_AT };
+    s.dpi_stages[0] = 400;
+    let report = r.soft.restore_profile(1, &image.with_settings(&s).unwrap()).unwrap();
+    assert_eq!(report.kept_macro_buttons, 1);
+    assert_eq!(r.settings().buttons[5], before);
+    assert_eq!(r.settings().dpi_stages[0], 400);
 }

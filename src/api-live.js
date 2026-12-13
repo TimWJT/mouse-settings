@@ -36,5 +36,9 @@ export function makeLiveApi(invoke) {
     checkForUpdate: () => invoke('check_for_update'),
     /** Installs the version the last check found (the app closes and reopens). Rejects with the reason if it can't. */
     installUpdate: () => invoke('install_update'),
+    /** Answers the app's `close-requested` at once (it then waits for `allowClose`). */
+    closeAck: () => invoke('close_ack'),
+    /** Edits saved (or discarded): closes the window, or quits the app if `quit`. */
+    allowClose: quit => invoke('allow_close', { quit: Boolean(quit) }),
   };
 }

@@ -280,6 +280,7 @@ function scheduleAutoSave(toastMsg, undoFn = null) {
     return;
   }
   state.saveState = 'saving';
+  discardArmed = null; // a new edit: a later "do it again to discard" must be asked again
   render();
   armAutoSave();
 }
@@ -320,7 +321,8 @@ async function flushAutoSave({ fromSettle = false } = {}) {
   const baseSnap = clone(state.base);
   const nextSnap = clone(state.settings);
   try {
-    await api.saveProfile(addr, baseSnap, nextSnap, state.modeSession);
+    const report = await api.saveProfile(addr, baseSnap, nextSnap, state.modeSession);
+    noteReload(report);
     // Another profile may have been loaded while this write ran; its base is not ours to touch.
     if (state.address === addr) {
       state.base = nextSnap;
@@ -350,6 +352,14 @@ async function flushAutoSave({ fromSettle = false } = {}) {
   return ok;
 }
 
+/** A save the mouse took but didn't switch to (it's the profile in use): say so, since the
+ *  mouse keeps running the old settings until then. */
+function noteReload(report) {
+  if (report?.reloadFailed) {
+    showToast("Saved to the mouse, but it's still running the old settings. Switch profiles or replug it to use them.", { err: true });
+  }
+}
+
 /** Cancels any pending debounced edit and waits for an already-running write to finish (before refresh or restoring the active profile). */
 async function cancelAutoSave() {
   clearTimeout(autoSaveTimer);
@@ -358,25 +368,62 @@ async function cancelAutoSave() {
   while (saveInFlight) await new Promise(r => setTimeout(r, 25));
 }
 
-/** Writes any pending edit now and waits for every write to finish. Returns true if safe to proceed.
- *  After a save already failed (the user was told and is trying again), it tries once more
- *  and then returns true even if that fails too: the second attempt discards the edit. */
+/** Writes any pending edit now (an earlier failed one gets another try) and waits for every
+ *  write to finish. True when nothing is left unsaved. Never discards anything itself. */
 async function settleAutoSave() {
   if (state.readOnly) return true;
   clearTimeout(autoSaveTimer);
   autoSaveTimer = null;
-  if (state.saveState === 'error') {
-    while (saveInFlight || saveQueued) await new Promise(r => setTimeout(r, 25));
-    if (state.settings && state.base && !equal(state.settings, state.base)) await flushAutoSave({ fromSettle: true });
-    while (saveInFlight || saveQueued) await new Promise(r => setTimeout(r, 25));
-    return true;
-  }
+  while (saveInFlight || saveQueued) await new Promise(r => setTimeout(r, 25));
   if (state.settings && state.base && !equal(state.settings, state.base)) {
     await flushAutoSave({ fromSettle: true });
   }
   while (saveInFlight || saveQueued) await new Promise(r => setTimeout(r, 25));
   return !state.settings || !state.base || equal(state.settings, state.base);
 }
+
+/** For something the user asked for that replaces the page (switch, close, refresh…):
+ *  saves pending edits first. If that fails, says `msg` and stops. Only doing the same thing
+ *  again, with no new edit in between, goes ahead and discards the edit. */
+let discardArmed = null;
+async function settleOrConfirm(msg) {
+  if (await settleAutoSave()) { discardArmed = null; return true; }
+  if (discardArmed === msg) { discardArmed = null; return true; }
+  discardArmed = msg;
+  showToast(msg, { err: true });
+  return false;
+}
+
+/** The close button, Alt+F4 and tray Quit: saves first (macro draft included); if that
+ *  fails, the window stays open and says so, and closing again discards. */
+let closing = false;
+async function closeAfterSaving(quit) {
+  if (closing) return;
+  closing = true;
+  try {
+    const verb = quit ? 'quit' : 'close';
+    const ms = state.macroStudio;
+    if (ms && JSON.stringify({ draft: ms.draft, meta: ms.meta }) !== ms.fullSnapshot) {
+      const draftMsg = `Your macro "${ms.draft.name || 'Untitled'}" isn't saved yet. Save it, or ${verb} again to discard it.`;
+      if (discardArmed !== draftMsg) {
+        discardArmed = draftMsg;
+        showToast(draftMsg, { err: true });
+        return;
+      }
+    }
+    if (!(await settleOrConfirm(`Couldn't save your last change. ${quit ? 'Quit' : 'Close'} again to discard it.`))) return;
+    await api.allowClose(quit);
+  } catch {
+    await api.allowClose(quit).catch(() => {});
+  } finally {
+    closing = false;
+  }
+}
+
+listen('close-requested', payload => {
+  api.closeAck().catch(() => {});
+  closeAfterSaving(Boolean(payload?.quit));
+});
 
 /** Runs one USB action at a time: a second click while one is running does nothing. */
 let busy = false;
@@ -402,10 +449,7 @@ function runDeferred() {
 
 /** Saves pending edits, then makes `addr` the active profile and loads it. Returns true if switched. */
 async function switchProfile(addr) {
-  if (!(await settleAutoSave())) {
-    showToast("Couldn't save your last change, so you're still on this profile. Switch again to discard it.", { err: true });
-    return false;
-  }
+  if (!(await settleOrConfirm("Couldn't save your last change, so you're still on this profile. Switch again to discard it."))) return false;
   await api.setCurrentProfile(addr);
   await loadProfile(addr);
   return true;
@@ -1744,6 +1788,8 @@ function openMacroEditor(m, isNew = false) {
   const draft = clone(m);
   const meta = clone(macroMetaFor(m.id ?? 'new'));
   state.macroStudio = {
+    // The mode run it belongs to: saving after a mode switch must not write into the other mode.
+    session: state.modeSession,
     phase: isNew ? 'pick-type' : 'edit',
     isNew,
     initialName: draft.name,
@@ -1785,8 +1831,17 @@ async function saveCurrentMacroNow() {
     showToast(problems[0], { err: true });
     return;
   }
+  if (ms.session !== state.modeSession) {
+    // Opened before software mode was switched: its number belongs to the other mode, so it
+    // could overwrite a different macro. Saving again saves it as a new macro in this mode.
+    ms.session = state.modeSession;
+    m.id = null;
+    ms.isNew = true;
+    showToast("Software mode was switched since you opened this macro, so it wasn't saved. Save again to add it as a new macro here.", { err: true });
+    return;
+  }
   try {
-    const saved = await api.saveMacro(toSave, state.modeSession);
+    const saved = await api.saveMacro(toSave, ms.session);
     setMacroMetaFor(saved.id, ms.meta);
     state.macros = await api.listMacros();
     state.macroBackups = await api.listMacroBackups().catch(() => state.macroBackups);
@@ -2514,12 +2569,9 @@ document.addEventListener('click', async e => {
     } else if (act === 'overwrite' && state.settings) {
       try {
         await exclusive(async () => {
-          if (!(await settleAutoSave())) {
-            showToast("Couldn't save your last change before copying. Try again to continue anyway.", { err: true });
-            return;
-          }
+          if (!(await settleOrConfirm("Couldn't save your last change before copying. Try again to continue anyway."))) return;
           const dst = await api.readProfile(addr);
-          await api.saveProfile(addr, dst.settings, state.settings, state.modeSession);
+          noteReload(await api.saveProfile(addr, dst.settings, state.settings, state.modeSession));
           state.backups = await api.listBackups().catch(() => state.backups);
           SFX.bind();
           showToast(`Copied to ${profileName(addr)}`);
@@ -2806,12 +2858,9 @@ document.addEventListener('click', async e => {
     if (state.copyFrom === state.copyTo) return;
     try {
       await exclusive(async () => {
-        if (!(await settleAutoSave())) {
-          showToast("Couldn't save your last change before copying. Try again to continue anyway.", { err: true });
-          return;
-        }
+        if (!(await settleOrConfirm("Couldn't save your last change before copying. Try again to continue anyway."))) return;
         const [src, dst] = await Promise.all([api.readProfile(state.copyFrom), api.readProfile(state.copyTo)]);
-        await api.saveProfile(state.copyTo, dst.settings, src.settings, state.modeSession);
+        noteReload(await api.saveProfile(state.copyTo, dst.settings, src.settings, state.modeSession));
         if (state.address === state.copyTo) await loadProfile(state.address);
         state.backups = await api.listBackups().catch(() => state.backups);
         SFX.bind();
@@ -2978,27 +3027,13 @@ document.addEventListener('click', async e => {
   if ('winMin' in btn.dataset) { win.minimize(); return; }
   if ('winMax' in btn.dataset) { win.toggleMaximize(); return; }
   // Save a waiting edit first: in software mode the hidden window is closed soon after.
-  if ('winClose' in btn.dataset) {
-    const failedBefore = state.saveState === 'error';
-    settleAutoSave().then(ok => {
-      // A first failure keeps the window open with the edit; closing again discards it.
-      if (!ok || (!failedBefore && state.saveState === 'error')) {
-        showToast("Couldn't save your last change. Close again to discard it.", { err: true });
-        return;
-      }
-      win.close();
-    }, () => win.close());
-    return;
-  }
+  if ('winClose' in btn.dataset) { closeAfterSaving(false); return; }
   if ('toggleRaw' in btn.dataset) { state.showRaw = !state.showRaw; render(); return; }
   if ('toggleSoftware' in btn.dataset) {
     const next = !state.software.enabled;
     try {
       await exclusive(async () => {
-        if (!(await settleAutoSave())) {
-          showToast("Couldn't save your last change before switching mode.", { err: true });
-          return;
-        }
+        if (!(await settleOrConfirm("Couldn't save your last change before switching mode. Switch again to discard it."))) return;
         state.software = await api.setSoftwareMode(next);
         await loadMouse();
         SFX.click();
@@ -3019,10 +3054,7 @@ document.addEventListener('click', async e => {
     if (count === state.writableSlots.length) return;
     try {
       await exclusive(async () => {
-        if (!(await settleAutoSave())) {
-          showToast("Couldn't save your last change before changing profiles.", { err: true });
-          return;
-        }
+        if (!(await settleOrConfirm("Couldn't save your last change before changing profiles. Try again to discard it."))) return;
         await api.setProfileCount(count);
         await loadMouse();
         SFX.bind();
@@ -3044,12 +3076,7 @@ document.addEventListener('click', async e => {
   }
   if ('refresh' in btn.dataset) {
     exclusive(async () => {
-      const failedBefore = state.saveState === 'error';
-      if (!(await settleAutoSave()) || (!failedBefore && state.saveState === 'error')) {
-        showToast("Couldn't save your last change. Refresh again to discard it.", { err: true });
-        return;
-      }
-      await loadMouse();
+      if (await settleOrConfirm("Couldn't save your last change. Refresh again to discard it.")) await loadMouse();
     });
     return;
   }
@@ -3060,15 +3087,16 @@ document.addEventListener('click', async e => {
         const targetAddr = state.backups.find(b => b.file === file)?.address;
         if (targetAddr === state.address) {
           await cancelAutoSave();
-        } else if (!(await settleAutoSave())) {
-          showToast("Couldn't save your last change before restoring. Try again to continue anyway.", { err: true });
-          return;
-        }
-        await api.restoreBackup(file, state.modeSession);
+        } else if (!(await settleOrConfirm("Couldn't save your last change before restoring. Try again to continue anyway."))) return;
+        const report = await api.restoreBackup(file, state.modeSession);
         await loadProfile(state.address);
         state.backups = await api.listBackups().catch(() => state.backups);
         SFX.bind();
-        showToast('Backup restored');
+        const kept = report?.keptMacroButtons || 0;
+        showToast(kept
+          ? `Backup restored. ${kept} button${kept === 1 ? '' : 's'} that used a macro kept ${kept === 1 ? 'its' : 'their'} current setting, since that macro may have changed since.`
+          : 'Backup restored');
+        noteReload(report);
       });
     } catch (err) { showToast(err?.message || String(err), { err: true }); }
     return;

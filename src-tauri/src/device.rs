@@ -352,7 +352,7 @@ impl<T: Transport> Mouse<T> {
     ) -> Result<WriteReport, Error> {
         let changed = new.diff(before).len();
         if changed == 0 {
-            return Ok(WriteReport { backup_file: None, bytes_changed: 0, reloaded: false });
+            return Ok(WriteReport { backup_file: None, bytes_changed: 0, reloaded: false, reload_failed: false, kept_macro_buttons: 0 });
         }
         let backup_file = backup(before)?;
 
@@ -365,9 +365,16 @@ impl<T: Transport> Mouse<T> {
         }
         // Make the mouse pick up the new settings now if this is the profile in use. The
         // write already succeeded and was verified, so a failure here isn't reported as one.
-        let reloaded = matches!(self.current_profile(), Ok(c) if c == address)
-            && self.set_current_profile(address).is_ok();
-        Ok(WriteReport { backup_file: Some(backup_file), bytes_changed: changed, reloaded })
+        // (If the profile in use can't be read, assume it's this one.)
+        let in_use = !matches!(self.current_profile(), Ok(c) if c != address);
+        let reloaded = in_use && self.set_current_profile(address).is_ok();
+        Ok(WriteReport {
+            backup_file: Some(backup_file),
+            bytes_changed: changed,
+            reloaded,
+            reload_failed: in_use && !reloaded,
+            kept_macro_buttons: 0,
+        })
     }
 
     /// Applies the page's edits to the profile on the mouse and writes it.
@@ -394,9 +401,9 @@ impl<T: Transport> Mouse<T> {
         self.write_profile_checked(address, &current, &new, backup)
     }
 
-    /// Puts a whole profile backup back, after the same macro check as an edit: a button
-    /// it points at a macro (that the profile on the mouse doesn't already) must point at
-    /// one of this app's macros on the mouse, or the button would run nothing or garbage.
+    /// Puts a whole profile backup back. Buttons it would point at a macro the profile
+    /// doesn't already use keep their current setting (see `keep_macro_buttons`); what's
+    /// left gets the same macro check as an edit.
     pub fn restore_profile(
         &mut self,
         address: u16,
@@ -408,6 +415,8 @@ impl<T: Transport> Mouse<T> {
         }
         self.check_writable(address)?;
         let current = self.read_profile(address)?;
+        let (settings, kept) = crate::profile::keep_macro_buttons(&current.settings(), &image.settings());
+        let image = &image.with_settings(&settings)?;
         self.check_new_macro_bindings(&current.settings(), &image.settings())
             .map_err(|e| match e {
                 Error::Refused(why) => {
@@ -415,7 +424,9 @@ impl<T: Transport> Mouse<T> {
                 }
                 other => other,
             })?;
-        self.write_profile_checked(address, &current, image, backup)
+        let mut report = self.write_profile_checked(address, &current, image, backup)?;
+        report.kept_macro_buttons = kept;
+        Ok(report)
     }
 
     /// A button newly pointed at a macro (`wanted` vs `base`) must point at one this app
@@ -713,4 +724,10 @@ pub struct WriteReport {
     pub backup_file: Option<String>,
     pub bytes_changed: usize,
     pub reloaded: bool,
+    /// The profile written is the one in use, but the mouse didn't switch to it again, so
+    /// it still runs the old settings until a profile switch or replug.
+    pub reload_failed: bool,
+    /// A restore: buttons left as they were because the backup pointed them at a macro
+    /// (macro numbers get reused, so it could have run a different macro).
+    pub kept_macro_buttons: usize,
 }

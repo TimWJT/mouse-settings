@@ -67,6 +67,10 @@ struct App {
     update_ready: Mutex<Option<String>>,
     /// A check or install is running (the tray item ignores clicks meanwhile).
     update_busy: AtomicBool,
+    /// The page agreed to the next window close (its edits are saved or it discarded them).
+    close_ok: AtomicBool,
+    /// A close or quit the page was asked about and hasn't answered yet: its number.
+    close_asked: AtomicU64,
 }
 
 impl App {
@@ -476,6 +480,53 @@ fn show_window(app: &AppHandle) {
 /// shown again and hidden once more (the newer hide gets its own full wait).
 static HIDES: AtomicU64 = AtomicU64::new(0);
 
+/// Close or quit, after the page saved its edits. The page gets `close-requested`
+/// `{ quit }` and answers with `close_ack` at once, then `allow_close` (or nothing, if it
+/// kept the window open to ask). A page that doesn't answer within 4 s (no window, or
+/// stuck) isn't waited for.
+fn ask_page_to_close(app: &AppHandle, quit: bool) {
+    let state = app.state::<App>();
+    if app.get_webview_window("main").is_none() {
+        return close_now(app, quit);
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let ask = NEXT.fetch_add(1, Ordering::SeqCst);
+    state.close_asked.store(ask, Ordering::SeqCst);
+    let _ = app.emit("close-requested", serde_json::json!({ "quit": quit }));
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(4));
+        let state = app.state::<App>();
+        if state.close_asked.compare_exchange(ask, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || close_now(&handle, quit));
+        }
+    });
+}
+
+fn close_now(app: &AppHandle, quit: bool) {
+    if quit {
+        app.exit(0);
+    } else if let Some(w) = app.get_webview_window("main") {
+        app.state::<App>().close_ok.store(true, Ordering::SeqCst);
+        let _ = w.close();
+    }
+}
+
+/// The page got `close-requested` and is dealing with it (no closing without it now).
+#[tauri::command]
+fn close_ack(app: State<'_, App>) {
+    app.close_asked.store(0, Ordering::SeqCst);
+}
+
+/// The page's edits are saved (or it discarded them): close the window, or quit.
+#[tauri::command]
+fn allow_close(handle: AppHandle, quit: bool) {
+    handle.state::<App>().close_asked.store(0, Ordering::SeqCst);
+    let app = handle.clone();
+    let _ = handle.run_on_main_thread(move || close_now(&app, quit));
+}
+
 /// Hides the window now and closes it a little later if it's still hidden.
 fn hide_to_tray(window: &tauri::Window) {
     let _ = window.hide();
@@ -518,7 +569,7 @@ fn build_tray(app: &tauri::App, software_on: bool) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(move |app, event| match event.id.as_ref() {
             "open" => show_window(app),
-            "quit" => app.exit(0),
+            "quit" => ask_page_to_close(app, true),
             "software" => {
                 // Off the UI thread: switching can wait on the mouse for a while.
                 let app = app.clone();
@@ -769,6 +820,8 @@ fn main() {
                 update_file: data.join("update.json"),
                 update_ready: Mutex::new(None),
                 update_busy: AtomicBool::new(false),
+                close_ok: AtomicBool::new(false),
+                close_asked: AtomicU64::new(0),
             };
             app.manage(state);
             // Signing out or shutting down skips the normal exit: hand the mouse back then too.
@@ -787,9 +840,16 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // In software mode the app must keep running: closing the window hides it.
             if let WindowEvent::CloseRequested { api, .. } = event {
-                if window.state::<App>().software_on.load(Ordering::SeqCst) {
+                let state = window.state::<App>();
+                // Alt+F4 and the like: the page saves (or asks) first, then closes itself.
+                if !state.close_ok.swap(false, Ordering::SeqCst) {
+                    api.prevent_close();
+                    ask_page_to_close(window.app_handle(), false);
+                    return;
+                }
+                // In software mode the app must keep running: closing the window hides it.
+                if state.software_on.load(Ordering::SeqCst) {
                     api.prevent_close();
                     hide_to_tray(window);
                 }
@@ -816,6 +876,8 @@ fn main() {
             set_autostart,
             check_for_update,
             install_update,
+            close_ack,
+            allow_close,
         ])
         .build(tauri::generate_context!())
         .expect("failed to start Mouse Settings");

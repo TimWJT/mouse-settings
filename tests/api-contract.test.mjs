@@ -35,7 +35,7 @@ const macro = {
 const sampleArgs = {
   readProfile: [1], saveProfile: [1, {}, {}, 3], setOnboardMode: [true], setCurrentProfile: [1],
   restoreBackup: ['profile-1-1.bin', 3], saveMacro: [macro, 3], deleteMacro: [6, 3], restoreMacroBackup: ['macro-6-1.bin', 3],
-  setSoftwareMode: [true], setProfileCount: [2], setAutostart: [true],
+  setSoftwareMode: [true], setProfileCount: [2], setAutostart: [true], allowClose: [true],
 };
 
 const jsType = { u8: 'number', u16: 'number', bool: 'boolean', String: 'string', Settings: 'object', Macro: 'object', 'Option<u64>': 'number' };

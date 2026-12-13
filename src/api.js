@@ -197,6 +197,10 @@ const preview = {
   async installUpdate() {
     throw new Error('Updates need the desktop app.');
   },
+  async closeAck() {},
+  async allowClose() {
+    return win.close();
+  },
   async restoreMacroBackup(file) {
     const b = macroBackups.find(x => x.file === file);
     if (!b) throw new Error(`${file} isn't a macro backup`);

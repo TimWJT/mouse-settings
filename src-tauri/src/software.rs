@@ -66,11 +66,21 @@ pub struct Store {
     /// Address → 256-byte profile image, hex.
     pub profiles: BTreeMap<u16, String>,
     pub macros: Vec<Macro>,
+    /// What `load` had to fix, for the page (not saved).
+    #[serde(skip)]
+    pub load_note: Option<String>,
 }
 
 impl Default for Store {
     fn default() -> Self {
-        Store { software_mode: true, profile_count: 0, active: 1, profiles: BTreeMap::new(), macros: Vec::new() }
+        Store {
+            software_mode: true,
+            profile_count: 0,
+            active: 1,
+            profiles: BTreeMap::new(),
+            macros: Vec::new(),
+            load_note: None,
+        }
     }
 }
 
@@ -107,8 +117,11 @@ impl Store {
                 }
             }
         };
-        match serde_json::from_slice(&bytes) {
-            Ok(s) => Ok(s),
+        match serde_json::from_slice::<Store>(&bytes) {
+            Ok(mut s) => {
+                s.load_note = s.repair(path)?;
+                Ok(s)
+            }
             Err(_) => {
                 let secs = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -122,6 +135,59 @@ impl Store {
                 Ok(Store::default())
             }
         }
+    }
+
+    /// Fixes a file that is valid JSON but damaged inside (a profile that can't be read or
+    /// fails its checksum, counts out of range), so nothing is silently dropped or saved
+    /// over. The file is copied aside first (`software.bad-<time>.json`); if that copy
+    /// fails, software mode doesn't start. Returns what was fixed, for the page.
+    fn repair(&mut self, path: &Path) -> Result<Option<String>, Error> {
+        if self.profiles.is_empty() {
+            return Ok(None); // never copied from the mouse yet
+        }
+        let good = |hex: &String| {
+            from_hex(hex).and_then(|b| ProfileImage::from_bytes(&b).ok()).filter(|i| i.crc_ok()).is_some()
+        };
+        let readable: Vec<u16> = ADDRESSES.iter().copied().filter(|a| self.profiles.get(a).is_some_and(good)).collect();
+        let damaged: Vec<u16> = ADDRESSES.iter().copied().filter(|a| !readable.contains(a)).collect();
+        let extra = self.profiles.keys().any(|a| !ADDRESSES.contains(a));
+        let count_ok = (1..=ADDRESSES.len() as u8).contains(&self.profile_count);
+        let active_ok = count_ok && (1..=self.profile_count as u16).contains(&self.active);
+        if damaged.is_empty() && !extra && count_ok && active_ok {
+            return Ok(None);
+        }
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let aside = path.with_extension(format!("bad-{secs}.json"));
+        fs::copy(path, &aside).map_err(|e| {
+            Error::Invalid(format!(
+                "The app's settings file is damaged and couldn't be copied aside ({e}), so software mode didn't start."
+            ))
+        })?;
+        let kept = format!("The original file was kept as {}.", aside.display());
+        if readable.is_empty() {
+            // Nothing usable: copy the profiles and macros from the mouse again.
+            self.profiles.clear();
+            self.profile_count = 0;
+            self.active = 1;
+            return Ok(Some(format!(
+                "None of the profiles in the app's settings file could be read, so they and the macros were copied from the mouse again. {kept}"
+            )));
+        }
+        let first = self.profiles[&readable[0]].clone();
+        self.profiles.retain(|a, hex| ADDRESSES.contains(a) && good(hex));
+        for &a in &damaged {
+            self.profiles.insert(a, first.clone());
+        }
+        self.profile_count = self.profile_count.clamp(1, ADDRESSES.len() as u8);
+        if !(1..=self.profile_count as u16).contains(&self.active) {
+            self.active = 1;
+        }
+        Ok(Some(if damaged.is_empty() {
+            format!("The app's settings file had a wrong profile count or active profile, so it was corrected. {kept}")
+        } else {
+            let list = damaged.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ");
+            format!("Profile {list} in the app's settings file couldn't be read, so it now starts as a copy of profile {}. {kept}", readable[0])
+        }))
     }
 
     /// Writes the file through a temporary one, so a crash can't leave half a file.
@@ -162,6 +228,8 @@ pub struct Soft {
     /// What the mouse refused on the last apply: sent again next time even if unchanged.
     refused: Refused,
     pub last_error: Option<String>,
+    /// `last_error` is from settings the mouse refused, so a clean apply clears it.
+    apply_problem: bool,
     /// A problem found when loading the settings file, shown once software mode starts.
     load_note: Option<String>,
     last_attempt: Option<Instant>,
@@ -199,13 +267,14 @@ struct Refused {
 
 impl Soft {
     pub fn new(path: PathBuf, backups: PathBuf, mut store: Store, sink: Arc<dyn InputSink>, emit: Emit) -> Soft {
-        let mut images: BTreeMap<u16, ProfileImage> = store
+        // `Store::load` already fixed what it could, and says what in `load_note`.
+        let images: BTreeMap<u16, ProfileImage> = store
             .profiles
             .iter()
             .filter(|(a, _)| ADDRESSES.contains(a))
             .filter_map(|(&a, hex)| Some((a, ProfileImage::from_bytes(&from_hex(hex)?).ok()?)))
             .collect();
-        let load_note = repair(&path, &mut store, &mut images);
+        let load_note = store.load_note.take();
         let mut soft = Soft {
             session: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
             path,
@@ -222,6 +291,7 @@ impl Soft {
             applied_dpi: None,
             refused: Refused::default(),
             last_error: None,
+            apply_problem: false,
             load_note,
             last_attempt: None,
             last_mode_check: Instant::now(),
@@ -257,6 +327,7 @@ impl Soft {
         let msg = e.to_string();
         if self.last_error.as_deref() != Some(msg.as_str()) {
             self.last_error = Some(msg);
+            self.apply_problem = false;
             self.emit_status();
         }
     }
@@ -375,6 +446,7 @@ impl Soft {
     /// Takes control of the mouse: host mode, button map and spy, LEDs, then all settings.
     pub fn arm<T: Transport>(&mut self, m: &mut Mouse<T>) -> Result<(), Error> {
         self.last_error = self.load_note.take();
+        self.apply_problem = false;
         if !self.seeded() {
             self.seed(m)?;
         }
@@ -465,9 +537,20 @@ impl Soft {
         self.refused = refused;
         if !problems.is_empty() {
             self.last_error = Some(problems.join(" "));
+            self.apply_problem = true;
+            self.emit_status();
+        } else if self.apply_problem && self.refused_nothing() {
+            // Everything the mouse refused before has now gone through.
+            self.last_error = None;
+            self.apply_problem = false;
             self.emit_status();
         }
         Ok(())
+    }
+
+    fn refused_nothing(&self) -> bool {
+        !self.refused.rate && !self.refused.map && self.refused.zones.is_empty()
+            && self.engine.current_dpi().map_or(true, |d| self.applied_dpi == Some(d))
     }
 
     /// `apply` for after a page command: a lost connection only marks the mouse for
@@ -734,7 +817,13 @@ impl Soft {
                 self.engine.set_settings(now, false);
             }
         }
-        Ok(WriteReport { backup_file, bytes_changed: changed, reloaded: address == self.store.active })
+        Ok(WriteReport {
+            backup_file,
+            bytes_changed: changed,
+            reloaded: address == self.store.active,
+            reload_failed: false,
+            kept_macro_buttons: 0,
+        })
     }
 
     /// Puts a profile backup file's settings into the app's profile `address`.
@@ -744,8 +833,11 @@ impl Soft {
         }
         let current = self.image(address)?;
         let base = current.settings();
+        let (settings, kept) = crate::profile::keep_macro_buttons(&base, &image.settings());
         // Always keep what's being replaced, so the restore itself can be undone.
-        self.write_settings(address, &base, &image.settings(), true)
+        let mut report = self.write_settings(address, &base, &settings, true)?;
+        report.kept_macro_buttons = kept;
+        Ok(report)
     }
 
     pub fn set_active(&mut self, address: u16) -> Result<(), Error> {
@@ -885,40 +977,6 @@ impl Soft {
         self.engine.set_macros(&self.store.macros);
         Ok(())
     }
-}
-
-/// Fixes a settings file that is valid JSON but incomplete or inconsistent (a profile that
-/// can't be read, counts out of range), so nothing is silently dropped on the next save.
-/// A damaged file is copied aside first. Returns what was fixed, for the page.
-fn repair(path: &Path, store: &mut Store, images: &mut BTreeMap<u16, ProfileImage>) -> Option<String> {
-    // Never copied from the mouse yet: seeding fills everything in.
-    let first = *images.values().next()?;
-    let missing: Vec<u16> = ADDRESSES.iter().copied().filter(|a| !images.contains_key(a)).collect();
-    let count_ok = (1..=ADDRESSES.len() as u8).contains(&store.profile_count);
-    store.profile_count = store.profile_count.clamp(1, ADDRESSES.len() as u8);
-    let active_ok = (1..=store.profile_count as u16).contains(&store.active);
-    if !active_ok {
-        store.active = 1;
-    }
-    if missing.is_empty() && count_ok && active_ok {
-        return None;
-    }
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let aside = path.with_extension(format!("bad-{secs}.json"));
-    let kept = match fs::copy(path, &aside) {
-        Ok(_) => format!("The original file was kept as {}.", aside.display()),
-        Err(_) => String::new(),
-    };
-    if missing.is_empty() {
-        return Some(format!("The app's settings file had a wrong profile count or active profile, so it was corrected. {kept}"));
-    }
-    for &a in &missing {
-        images.insert(a, first);
-    }
-    let list = missing.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ");
-    Some(format!(
-        "Profile {list} in the app's settings file couldn't be read, so it now starts as a copy of another profile. {kept}"
-    ))
 }
 
 impl Drop for Soft {

@@ -584,20 +584,16 @@ fn a_change_made_before_a_mode_switch_is_refused_not_redirected() {
 }
 
 #[test]
-fn restoring_a_backup_that_points_at_a_missing_macro_is_refused() {
+fn restoring_a_backup_leaves_buttons_it_would_point_at_a_macro() {
     let mut m = mouse();
     let mut s = sample().settings();
+    let before = s.buttons[5];
     s.buttons[5] = Binding::Macro { sector: 7, offset: CODE_AT };
-    let backup = sample().with_settings(&s).unwrap();
-    // Sector 7 is empty on the mouse: the button would run nothing.
-    let err = m.restore_profile(1, &backup, no_backup).unwrap_err().to_string();
-    assert!(err.contains("no macro at sector 7"), "{err}");
-    assert!(sim(&mut m).writes_started.is_empty(), "nothing written");
-
-    // A backup that changes only ordinary settings goes back as before.
-    let mut plain = sample().settings();
-    plain.dpi_stages[0] = 400;
-    let report = m.restore_profile(1, &sample().with_settings(&plain).unwrap(), no_backup).unwrap();
-    assert!(report.bytes_changed > 0);
-    assert_eq!(m.read_profile(1).unwrap().settings().dpi_stages[0], 400);
+    s.dpi_stages[0] = 400;
+    // Macro numbers get reused, so "sector 7" in an old backup may be a different macro now.
+    let report = m.restore_profile(1, &sample().with_settings(&s).unwrap(), no_backup).unwrap();
+    assert_eq!(report.kept_macro_buttons, 1);
+    let now = m.read_profile(1).unwrap().settings();
+    assert_eq!(now.buttons[5], before, "kept its current setting");
+    assert_eq!(now.dpi_stages[0], 400, "the rest is restored");
 }

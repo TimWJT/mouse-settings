@@ -113,16 +113,29 @@ impl Session {
         // The connection dropped after taking control (or just now): the mouse may still be
         // in host mode with its buttons diverted. Reopen it and hand it back if so.
         if soft.ever_armed() && self.mouse.is_none() {
-            if let Ok(t) = (self.open)() {
-                let mut m = Mouse::new(t);
-                let _ = m.hidpp.drain();
-                if matches!(m.mode(), Ok(Mode::Host)) {
-                    result = soft.disarm(&mut m);
-                } else if dropped {
-                    result = Ok(());
+            match (self.open)() {
+                Ok(t) => {
+                    let mut m = Mouse::new(t);
+                    let _ = m.hidpp.drain();
+                    match m.mode() {
+                        Ok(Mode::Host) => result = soft.disarm(&mut m),
+                        Ok(_) if dropped => result = Ok(()),
+                        Ok(_) => {}
+                        // Can't tell whether it's still diverted: not a confirmed handback.
+                        Err(e) => result = Err(e),
+                    }
+                    self.mouse = Some(m);
+                    self.wakes = false;
                 }
-                self.mouse = Some(m);
-                self.wakes = false;
+                // Unplugged: plugging it in again starts it on its own profiles, so
+                // nothing is left diverted.
+                Err(Error::NotFound(_)) => {
+                    if dropped {
+                        result = Ok(());
+                    }
+                }
+                // Plugged in but can't be opened: it may still be diverted.
+                Err(e) => result = Err(e),
             }
         }
         result

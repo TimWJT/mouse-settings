@@ -257,6 +257,27 @@ pub struct ProfileImage {
     bytes: [u8; PROFILE_LEN],
 }
 
+/// For restoring a backup: `restored` with every button it would point at a macro keep
+/// its `current` setting instead, unless it's already that exact macro binding. Macro
+/// numbers get reused (a deleted macro's number goes to the next new one, and software
+/// mode and the mouse number theirs separately), so an old backup's "macro 6" may now be
+/// a different macro. Returns the settings to write and how many buttons were kept.
+pub fn keep_macro_buttons(current: &Settings, restored: &Settings) -> (Settings, usize) {
+    let mut out = restored.clone();
+    let mut kept = 0;
+    for (now, list) in [(&current.buttons, &mut out.buttons), (&current.gshift_buttons, &mut out.gshift_buttons)] {
+        for (i, b) in list.iter_mut().enumerate() {
+            if matches!(b, Binding::Macro { .. }) && now.get(i) != Some(b) {
+                if let Some(c) = now.get(i) {
+                    *b = *c;
+                    kept += 1;
+                }
+            }
+        }
+    }
+    (out, kept)
+}
+
 impl ProfileImage {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
         let bytes: [u8; PROFILE_LEN] = bytes
