@@ -283,8 +283,14 @@ pub enum SectorKind {
     Foreign,
 }
 
+/// True if `bytes` hold nothing: all `0xFF` (erased) or all `0x00`. The G502 HERO's unused
+/// sectors come from the factory as zeros, and this app erases to `0xFF`.
+pub fn is_blank(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&x| x == 0xFF) || bytes.iter().all(|&x| x == 0x00)
+}
+
 pub fn classify(sector: u16, bytes: &[u8]) -> SectorKind {
-    if bytes.iter().all(|&x| x == 0xFF) {
+    if is_blank(bytes) {
         return SectorKind::Empty;
     }
     match decode_sector(sector, bytes) {
@@ -476,7 +482,7 @@ pub mod tests {
     #[test]
     fn foreign_and_damaged_sectors_are_not_ours() {
         assert_eq!(classify(6, &[0xFF; SECTOR_LEN]), SectorKind::Empty);
-        assert_eq!(classify(6, &[0x00; SECTOR_LEN]), SectorKind::Foreign);
+        assert_eq!(classify(6, &[0x00; SECTOR_LEN]), SectorKind::Empty, "factory-blank sectors are zeros");
         let mut b = encode_sector(&ctrl_c()).unwrap();
         b[50] ^= 1;
         assert_eq!(classify(6, &b), SectorKind::Foreign, "CRC no longer matches");

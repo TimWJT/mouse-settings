@@ -763,7 +763,7 @@ impl Soft {
         if bytes.len() != PROFILE_LEN {
             return Err(Error::Invalid("That macro backup isn't 256 bytes".into()));
         }
-        if bytes.iter().all(|&b| b == 0xFF) {
+        if macros::is_blank(bytes) {
             if self.store.macros.iter().any(|m| m.id == Some(id)) {
                 self.delete_macro(id)?;
             }

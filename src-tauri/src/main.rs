@@ -405,9 +405,30 @@ fn main_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
     Some(window)
 }
 
-/// Shrinks the window to fit the screen it opened on (above the taskbar) if its usual
-/// size doesn't, and centres it there.
+/// Windows "Text size" (Settings > Accessibility), e.g. 1.15 for 115%. The page grows by
+/// it, so the window has to as well or the right-hand cards get cut off.
+#[cfg(windows)]
+fn text_scale() -> f64 {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (key, name) = (wide(r"Software\Microsoft\Accessibility"), wide("TextScaleFactor"));
+    let mut value: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: null-terminated strings and a DWORD-sized out buffer.
+    let r = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), (&mut value as *mut u32).cast(), &mut size)
+    };
+    if r == 0 && (100..=225).contains(&value) { value as f64 / 100.0 } else { 1.0 }
+}
+#[cfg(not(windows))]
+fn text_scale() -> f64 {
+    1.0
+}
+
+/// Sizes the window so the whole page shows (allowing for Windows text size), shrinks it
+/// to the screen it opened on (above the taskbar) if that doesn't fit, and centres it.
 fn fit_on_screen(window: &tauri::WebviewWindow, width: f64, height: f64) {
+    let (width, height) = (width * text_scale(), height * text_scale());
     let Ok(Some(monitor)) = window.current_monitor().or_else(|_| window.primary_monitor()) else { return };
     let scale = monitor.scale_factor();
     let area = monitor.work_area();

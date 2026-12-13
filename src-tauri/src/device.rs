@@ -466,11 +466,11 @@ impl<T: Transport> Mouse<T> {
         }
     }
 
-    /// True if the first 16 bytes of `sector` are all `0xFF` (it may be empty).
+    /// True if the first 16 bytes of `sector` are blank (it may be empty).
     fn starts_empty(&mut self, sector: u16) -> Result<bool, Error> {
         let [s_hi, s_lo] = sector.to_be_bytes();
         match self.hidpp.call(FEATURE_ONBOARD, 5, &[s_hi, s_lo, 0, 0]) {
-            Ok(chunk) => Ok(chunk.iter().all(|&b| b == 0xFF)),
+            Ok(chunk) => Ok(macros::is_blank(&chunk)),
             Err(Error::Device { code: 0x02 | 0x03, .. }) => Ok(false),
             Err(e) => Err(e),
         }

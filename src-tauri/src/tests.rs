@@ -391,6 +391,18 @@ fn foreign_data_profiles_and_unknown_sectors_are_never_written() {
 }
 
 #[test]
+fn factory_blank_zero_sectors_take_macros() {
+    // The real G502 HERO's unused sectors read as all zeros, not 0xFF.
+    let mut m = mouse();
+    for s in [6u16, 7, 8] {
+        sim(&mut m).sectors.insert(s, vec![0x00; 256]);
+    }
+    let saved = m.save_macro(&ctrl_c(), no_macro_backup).unwrap();
+    assert_eq!(saved.id, Some(6));
+    assert_eq!(m.list_macros().unwrap().len(), 1);
+}
+
+#[test]
 fn full_memory_is_refused() {
     let mut m = mouse();
     for _ in 0..3 {

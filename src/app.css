@@ -174,7 +174,6 @@ input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
 }
 .status-dot.off { background: #ef4444; box-shadow: none; }
 .status-dot.wait { background: #eab340; box-shadow: none; }
-.titlebar-brand .save-status { font-size: 11px; margin-left: 4px; }
 .save-status {
   font-size: var(--fs-label);
   font-weight: 500;
@@ -250,6 +249,17 @@ input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
   padding-top: 10px;
   border-top: 1px solid var(--div);
 }
+.foot-status {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 0 12px 10px;
+  font-size: 11px;
+  color: var(--t3);
+}
+.foot-line { display: flex; align-items: center; gap: 7px; }
+.foot-line.save-status { font-size: 11px; padding-left: 13px; }
+.foot-dot { width: 6px; height: 6px; border-radius: 99px; background: var(--a); flex-shrink: 0; }
 
 /* Persistent Left Library Panel */
 .lib-panel {
@@ -1068,6 +1078,21 @@ input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
   flex-shrink: 0;
   position: relative;
 }
+.macro-len {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 1px);
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  white-space: nowrap;
+  pointer-events: none;
+  font-size: 11px;
+  color: var(--t3);
+}
+.macro-len .mono { font-size: 12px; font-weight: 600; }
+.macro-len.near { color: #eab340; }
+.macro-len.over { color: #f87171; }
 .ghub-foot-btn {
   width: 160px;
   padding: 10px 0;

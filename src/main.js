@@ -1,7 +1,7 @@
 import { api, isPreview, listen, win } from './api.js';
 import {
   MOD, KEY_USAGE, USAGE_NAME, RATES, DPI, MACRO_OFFSET,
-  bindingLabel, macroBinding, macroProblems, partnerStep,
+  bindingLabel, macroBinding, macroProblems, maxMacroSteps, partnerStep,
   rgbToHex, hexToRgb, snapDpi, clone, equal,
 } from './model.js';
 
@@ -140,6 +140,10 @@ const state = {
   accent: localStorage.getItem('ms_accent') || 'cobalt',
   customAccentHex: /^#[0-9a-fA-F]{6}$/.test(localStorage.getItem('ms_accent_hex') || '') ? localStorage.getItem('ms_accent_hex') : '#5B9BF8',
   soundOn: localStorage.getItem('ms_sound') !== '0',
+  sfxHover: localStorage.getItem('ms_sfx_hover') === '1',
+  sfxClick: localStorage.getItem('ms_sfx_click') !== '0',
+  sfxBind: localStorage.getItem('ms_sfx_bind') !== '0',
+  soundVol: Math.min(100, Math.max(0, Number(localStorage.getItem('ms_sound_vol') ?? 70) || 0)),
   tab: 'buttons',
   selectedStage: 0,
   selectedSlot: null,
@@ -212,6 +216,8 @@ function playTone(f1, f2, dur, vol, delay = 0, retried = false) {
   osc.frequency.setValueAtTime(f1, t0);
   if (f2 !== f1) osc.frequency.exponentialRampToValueAtTime(Math.max(40, f2), t0 + dur);
   gain.gain.setValueAtTime(0.0001, t0);
+  vol = Math.min(0.6, vol * 7 * (state.soundVol / 100));
+  if (vol < 0.0002) return;
   gain.gain.linearRampToValueAtTime(vol, t0 + 0.004);
   gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
   osc.connect(gain);
@@ -224,20 +230,20 @@ const SFX = {
     const now = performance.now();
     if (now - lastHoverSfx < 65) return;
     lastHoverSfx = now;
-    playTone(300, 235, 0.024, 0.014);
+    if (state.sfxHover) playTone(300, 235, 0.024, 0.014);
   },
-  click() { playTone(280, 155, 0.028, 0.036); },
-  tab() { playTone(260, 325, 0.036, 0.028); },
-  bind() { playTone(340, 250, 0.045, 0.036); },
-  undo() { playTone(330, 270, 0.036, 0.028, 0); playTone(250, 210, 0.048, 0.026, 0.03); },
-  del() { playTone(170, 105, 0.055, 0.04); },
+  click() { if (state.sfxClick) playTone(280, 155, 0.028, 0.036); },
+  tab() { if (state.sfxClick) playTone(260, 325, 0.036, 0.028); },
+  bind() { if (state.sfxBind) playTone(340, 250, 0.045, 0.036); },
+  undo() { if (state.sfxClick) { playTone(330, 270, 0.036, 0.028, 0); playTone(250, 210, 0.048, 0.026, 0.03); } },
+  del() { if (state.sfxClick) playTone(170, 105, 0.055, 0.04); },
   tick() {
     const now = performance.now();
     if (now - lastTickSfx < 38) return;
     lastTickSfx = now;
-    playTone(410, 310, 0.015, 0.016);
+    if (state.sfxClick) playTone(410, 310, 0.015, 0.016);
   },
-  rec(on) { on ? playTone(340, 420, 0.055, 0.034) : playTone(380, 280, 0.055, 0.032); },
+  rec(on) { if (!state.sfxClick) return; on ? playTone(340, 420, 0.055, 0.034) : playTone(380, 280, 0.055, 0.032); },
 };
 
 /* ---- Toast & Serialized Debounced Auto-Save ---- */
@@ -1003,6 +1009,17 @@ function renderMacroStudio() {
         `) : ''}
         <button class="ghub-foot-btn ghub-foot-reset" data-cancel-macro>Cancel</button>
         <button class="ghub-foot-btn ghub-foot-save" data-save-macro>Save</button>
+        ${(() => {
+          // The mouse keeps each macro in one 256-byte memory slot, so length is capped.
+          const max = maxMacroSteps(m.mode);
+          const n = m.steps.length;
+          const level = n > max ? 'over' : n >= max - 12 ? 'near' : '';
+          const note = n > max ? `Too long to save: remove ${n - max} step${n - max === 1 ? '' : 's'}`
+            : level ? `${max - n} step${max - n === 1 ? '' : 's'} left` : '';
+          return `<div class="macro-len ${level}" title="Each key press and release, mouse click and delay is one step. A macro holds at most ${max}.">
+            <span class="mono">${n} / ${max} steps</span>${note ? `<span>${note}</span>` : ''}
+          </div>`;
+        })()}
       </div>
     </div>`;
 }
@@ -1321,9 +1338,24 @@ function renderSettingsMain() {
         </div>
       </div>
 
-      <div class="surf" data-style="border-radius:16px; padding:16px 20px; display:flex; align-items:center; justify-content:space-between;">
-        <span data-style="font-size:var(--fs-section); font-weight:600;">Sound Effects</span>
-        <button data-toggle-sound class="toggle-pill ${s.soundOn ? 'on' : ''}" title="Toggle UI sound effects"></button>
+      <div class="surf" data-style="border-radius:16px; padding:16px 20px; display:flex; flex-direction:column; gap:12px;">
+        <div data-style="display:flex; align-items:center; justify-content:space-between;">
+          <span data-style="font-size:var(--fs-section); font-weight:600;">Sound Effects</span>
+          <button data-toggle-sound class="toggle-pill ${s.soundOn ? 'on' : ''}" title="Turn sound effects on or off"></button>
+        </div>
+        <div data-style="display:flex; align-items:center; gap:12px; opacity:${s.soundOn ? 1 : 0.4};">
+          <span data-style="font-size:var(--fs-label); font-weight:700; text-transform:uppercase; letter-spacing:0.06em; color:var(--t3);">Volume</span>
+          <input type="range" data-sound-vol min="0" max="100" step="5" value="${s.soundVol}" ${s.soundOn ? '' : 'disabled'} data-style="flex:1;" />
+          <span class="mono" data-style="font-size:var(--fs-control); font-weight:600; width:42px; text-align:right;">${s.soundVol}%</span>
+        </div>
+        ${[['sfxHover', 'Hover sound', 'When the pointer moves over a button'], ['sfxClick', 'Click sound', 'When you click a button, tab or slider'], ['sfxBind', 'Change sound', 'When a binding or setting is applied']].map(([key, label, hint]) => `
+          <div data-style="display:flex; align-items:center; justify-content:space-between; gap:12px; opacity:${s.soundOn ? 1 : 0.4};">
+            <div data-style="display:flex; flex-direction:column; gap:2px;">
+              <span data-style="font-size:var(--fs-control); font-weight:600;">${label}</span>
+              <span data-style="font-size:var(--fs-label); color:var(--t3);">${hint}</span>
+            </div>
+            <button data-toggle-sfx="${key}" class="toggle-pill ${s[key] ? 'on' : ''}" title="Turn the ${label.toLowerCase()} on or off" ${s.soundOn ? '' : 'disabled'}></button>
+          </div>`).join('')}
       </div>
 
       <div class="surf" data-style="border-radius:16px; padding:16px 20px; display:flex; align-items:center; justify-content:space-between;">
@@ -1438,7 +1470,6 @@ function render() {
           <rect x="115" y="40" width="26" height="52" rx="11" fill="#1c1f27"/>
         </svg>
         <span>Mouse Settings</span>
-        ${s.connected ? `<span class="save-status mono" data-style="color:${s.saveState === 'error' ? '#f87171' : s.saveState === 'saving' ? 'var(--a)' : 'var(--t3)'};"> ${s.saveState === 'saving' ? 'Saving…' : s.saveState === 'error' ? 'Error' : 'Saved'}</span>` : ''}
       </div>
       <div class="titlebar-controls">
         <button class="titlebar-btn" data-win-min title="Minimize" aria-label="Minimize">
@@ -1462,9 +1493,6 @@ function render() {
                 <span>${esc(s.info?.name?.replace(' (sample)', '') || 'G502 HERO')}${isPreview ? ' · Sample' : ''}</span>
               </div>
             </div>
-            ${s.connected && s.info?.mode === 'software' ? `
-              <div data-style="display:inline-flex; align-items:center; gap:6px; align-self:flex-start; margin-top:2px; padding:3px 8px; border-radius:7px; background:var(--a-soft); color:var(--a); font-size:11px; font-weight:600;">Controlled by this app</div>
-            ` : ''}
             ${s.connected ? `
               <div class="profile-seg" data-style="grid-template-columns:repeat(${s.writableSlots.length}, 1fr);">
                 ${s.writableSlots.map((addr, idx) => `
@@ -1486,6 +1514,12 @@ function render() {
         </div>
 
         <div class="sidebar-foot">
+          ${s.connected ? `
+            <div class="foot-status">
+              ${s.info?.mode === 'software' ? `<div class="foot-line"><span class="foot-dot"></span>Mouse run by this app</div>` : ''}
+              <div class="foot-line save-status" data-style="color:${s.saveState === 'error' ? '#f87171' : s.saveState === 'saving' ? 'var(--a)' : 'var(--t3)'};">${s.saveState === 'saving' ? 'Saving…' : s.saveState === 'error' ? "Couldn't save" : 'All changes saved'}</div>
+            </div>
+          ` : ''}
           <button class="nav-btn ${s.tab === 'settings' ? 'active' : ''}" data-tab="settings">
             <span class="nav-icon">${ICONS.settings}</span>
             <span>Settings</span>
@@ -2563,6 +2597,14 @@ document.addEventListener('click', async e => {
   const btn = e.target.closest('button, [data-zone]');
   if (!btn) return;
 
+  if (btn.dataset.toggleSfx) {
+    const key = btn.dataset.toggleSfx;
+    state[key] = !state[key];
+    localStorage.setItem({ sfxHover: 'ms_sfx_hover', sfxClick: 'ms_sfx_click', sfxBind: 'ms_sfx_bind' }[key], state[key] ? '1' : '0');
+    if (state[key]) (key === 'sfxHover' ? playTone(300, 235, 0.024, 0.014) : key === 'sfxBind' ? SFX.bind() : SFX.click());
+    render();
+    return;
+  }
   if ('toggleSound' in btn.dataset) {
     state.soundOn = !state.soundOn;
     localStorage.setItem('ms_sound', state.soundOn ? '1' : '0');
@@ -2951,6 +2993,13 @@ function setCustomAccent(hex) {
 }
 
 document.addEventListener('input', e => {
+  if (e.target.matches('[data-sound-vol]')) {
+    state.soundVol = Number(e.target.value);
+    localStorage.setItem('ms_sound_vol', String(state.soundVol));
+    e.target.nextElementSibling.textContent = `${state.soundVol}%`;
+    playTone(280, 155, 0.028, 0.036); // a sample at the new volume, whichever sounds are on
+    return;
+  }
   if (e.target.matches('[data-lrate]') && state.settings) {
     if (!historyPushedForInput) { pushHistory(); historyPushedForInput = true; }
     SFX.tick();
