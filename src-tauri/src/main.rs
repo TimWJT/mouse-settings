@@ -36,7 +36,7 @@ mod software_tests;
 mod tests;
 mod worker;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -71,8 +71,24 @@ struct App {
 
 impl App {
     fn new_soft(&self, store: Store) -> Soft {
-        Soft::new(self.store_path.clone(), self.backups.clone(), store, input::platform_sink(), self.emit.clone())
+        Soft::new(self.store_path.clone(), soft_backups(&self.backups), store, input::platform_sink(), self.emit.clone())
     }
+
+    /// The backups of the mode in use, which are the ones listed and restored.
+    fn backup_dir(&self) -> PathBuf {
+        if self.software_on.load(Ordering::SeqCst) {
+            soft_backups(&self.backups)
+        } else {
+            self.backups.clone()
+        }
+    }
+}
+
+/// Software mode keeps its backups apart from the mouse's: its profiles and macro numbers
+/// are the app's own, so restoring one into the other mode could point buttons at the
+/// wrong macro. (Backups from before 2.4.1 are all in the main folder.)
+fn soft_backups(root: &Path) -> PathBuf {
+    root.join("software")
 }
 
 #[derive(Serialize)]
@@ -219,7 +235,7 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 fn list_backups(app: State<'_, App>) -> Vec<backup::BackupEntry> {
-    backup::list(&app.backups)
+    backup::list(&app.backup_dir())
 }
 
 /// Onboard mode: writes the backup back to the mouse. Software mode: loads it into the
@@ -227,7 +243,7 @@ fn list_backups(app: State<'_, App>) -> Vec<backup::BackupEntry> {
 #[tauri::command]
 async fn restore_backup(app: State<'_, App>, file: String, session: Option<u64>) -> Result<WriteReport, String> {
     let dir = app.backups.clone();
-    let (address, image) = backup::load(&dir, &file)?;
+    let (address, image) = backup::load(&app.backup_dir(), &file)?;
     Ok(app
         .worker
         .soft_or_mouse_in(
@@ -239,7 +255,7 @@ async fn restore_backup(app: State<'_, App>, file: String, session: Option<u64>)
                 }
                 Ok(report)
             },
-            move |m| m.write_profile(address, &image, |old| backup::save(&dir, address, old)),
+            move |m| m.restore_profile(address, &image, |old| backup::save(&dir, address, old)),
         )
         .await?)
 }
@@ -288,14 +304,14 @@ async fn delete_macro(app: State<'_, App>, id: u16, session: Option<u64>) -> Res
 
 #[tauri::command]
 fn list_macro_backups(app: State<'_, App>) -> Vec<backup::MacroBackupEntry> {
-    backup::list_macros(&app.backups)
+    backup::list_macros(&app.backup_dir())
 }
 
 /// Puts a macro backup back (onboard: into its sector, whose current bytes are backed up first).
 #[tauri::command]
 async fn restore_macro_backup(app: State<'_, App>, file: String, session: Option<u64>) -> Result<(), String> {
     let dir = app.backups.clone();
-    let (sector, bytes) = backup::load_macro(&dir, &file)?;
+    let (sector, bytes) = backup::load_macro(&app.backup_dir(), &file)?;
     Ok(app
         .worker
         .soft_or_mouse_in(
@@ -540,16 +556,22 @@ fn toggle_from_tray(app: &AppHandle) {
         }
     }
     if problem.is_none() {
+        // The job itself updates the flag, page and tray, so a switch that finishes after
+        // this stopped waiting still shows up correctly.
+        let (on_flag, handle) = (state.software_on.clone(), app.clone());
         let reply = state.worker.session_blocking(Duration::from_secs(30), move |s| {
             let err = switch_software(s, soft).err().map(|e| e.to_string());
-            (status_of(s), err)
+            let status = status_of(s);
+            on_flag.store(status.enabled, Ordering::SeqCst);
+            let _ = handle.emit("software-status", serde_json::json!(status));
+            let (h, on) = (handle.clone(), status.enabled);
+            let _ = handle.run_on_main_thread(move || {
+                let _ = soft_item_sync(&h, on);
+            });
+            err
         });
         match reply {
-            Some((status, err)) => {
-                state.software_on.store(status.enabled, Ordering::SeqCst);
-                let _ = app.emit("software-status", serde_json::json!(status));
-                problem = err;
-            }
+            Some(err) => problem = err,
             None => problem = Some("The mouse didn't answer in time. Try again from Settings.".into()),
         }
     }
@@ -681,8 +703,20 @@ fn install_update_now(app: &AppHandle, version: &str) -> Result<(), String> {
     }
     let state = app.state::<App>();
     // Give the mouse back before the installer closes the app, so it's never left diverted.
-    let _ = state.worker.session_blocking(Duration::from_secs(3), |s| s.stop_software());
-    if let Err(e) = update::run_installer(&path) {
+    // If that isn't confirmed, don't update: the app keeps running and keeps the mouse working.
+    let handback = match state.worker.session_blocking(Duration::from_secs(3), |s| s.stop_software()) {
+        Some(Ok(())) => Ok(()),
+        Some(Err(e)) => Err(e.to_string()),
+        None => Err("the mouse didn't answer in time".to_string()),
+    };
+    let result = handback
+        .map_err(|why| {
+            format!(
+                "Couldn't give the mouse back before updating ({why}), so the update wasn't installed. Try again. If it keeps happening, unplug and replug the mouse first."
+            )
+        })
+        .and_then(|()| update::run_installer(&path));
+    if let Err(e) = result {
         // Software mode is still on in the settings file: take the mouse again.
         if state.software_on.load(Ordering::SeqCst) {
             if let Ok(store) = Store::load(&state.store_path) {
@@ -724,7 +758,7 @@ fn main() {
             };
             let on = cfg!(windows) && store.as_ref().is_some_and(|s| s.software_mode);
             let soft = store.filter(|_| on).map(|store| {
-                Soft::new(store_path.clone(), backups.clone(), store, input::platform_sink(), emit.clone())
+                Soft::new(store_path.clone(), soft_backups(&backups), store, input::platform_sink(), emit.clone())
             });
             let state = App {
                 worker: Worker::spawn(open_mouse, soft, note, Some(emit.clone())),

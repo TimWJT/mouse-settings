@@ -582,3 +582,22 @@ fn a_change_made_before_a_mode_switch_is_refused_not_redirected() {
         worker.session(|s| s.stop_software()).await.unwrap();
     });
 }
+
+#[test]
+fn restoring_a_backup_that_points_at_a_missing_macro_is_refused() {
+    let mut m = mouse();
+    let mut s = sample().settings();
+    s.buttons[5] = Binding::Macro { sector: 7, offset: CODE_AT };
+    let backup = sample().with_settings(&s).unwrap();
+    // Sector 7 is empty on the mouse: the button would run nothing.
+    let err = m.restore_profile(1, &backup, no_backup).unwrap_err().to_string();
+    assert!(err.contains("no macro at sector 7"), "{err}");
+    assert!(sim(&mut m).writes_started.is_empty(), "nothing written");
+
+    // A backup that changes only ordinary settings goes back as before.
+    let mut plain = sample().settings();
+    plain.dpi_stages[0] = 400;
+    let report = m.restore_profile(1, &sample().with_settings(&plain).unwrap(), no_backup).unwrap();
+    assert!(report.bytes_changed > 0);
+    assert_eq!(m.read_profile(1).unwrap().settings().dpi_stages[0], 400);
+}

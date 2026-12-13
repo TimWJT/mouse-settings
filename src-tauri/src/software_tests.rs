@@ -708,3 +708,58 @@ fn a_live_setting_the_mouse_refused_is_sent_again_next_time() {
     assert_eq!(r.sim().dpi, 1600);
     assert_eq!(r.sim().zone_effects.iter().map(|z| z.0).collect::<Vec<_>>(), vec![1]);
 }
+
+#[test]
+fn a_settings_file_with_an_unreadable_profile_is_repaired_and_kept_aside() {
+    let r = rig();
+    let path = r.dir.join("software.json");
+    let mut store = Store::load(&path).unwrap();
+    store.profiles.insert(2, "zz".into());
+    store.profile_count = 9;
+    store.save(&path).unwrap();
+
+    let mut soft = Soft::new(path.clone(), r.dir.join("b"), Store::load(&path).unwrap(), r.sink.clone(), Arc::new(|_: &str, _| {}));
+    for a in 1..=5 {
+        assert!(soft.read_profile(a).is_ok(), "profile {a} present");
+    }
+    assert_eq!(soft.store.profile_count, 5);
+    let mut m = Mouse::new(MockMouse::new());
+    soft.arm(&mut m).unwrap();
+    let note = soft.last_error.clone().unwrap();
+    assert!(note.contains("Profile 2"), "{note}");
+    let kept = std::fs::read_dir(&r.dir).unwrap().filter_map(|e| e.ok()).any(|e| e.file_name().to_string_lossy().contains(".bad-"));
+    assert!(kept, "the damaged file was copied aside");
+}
+
+#[test]
+fn a_missing_macro_only_blocks_buttons_newly_set_to_it() {
+    let mut r = rig();
+    // A button already bound to macro 9, which isn't in the app's list (say, it failed to import).
+    let path = r.dir.join("software.json");
+    let mut s = r.settings();
+    s.buttons[5] = Binding::Macro { sector: 9, offset: crate::macros::CODE_AT };
+    let mut store = Store::load(&path).unwrap();
+    let image = r.soft.read_profile(1).unwrap().with_settings(&s).unwrap();
+    store.profiles.insert(1, image.bytes().iter().map(|b| format!("{b:02x}")).collect());
+    store.save(&path).unwrap();
+    r.soft = Soft::new(path.clone(), r.dir.join("b"), Store::load(&path).unwrap(), r.sink.clone(), Arc::new(|_: &str, _| {}));
+
+    r.edit(|s| s.dpi_stages[0] = 400); // unrelated: saves
+    let base = r.settings();
+    let mut bad = base.clone();
+    bad.buttons[6] = Binding::Macro { sector: 9, offset: crate::macros::CODE_AT };
+    assert!(r.soft.save_profile(1, &base, &bad).is_err(), "a new binding to it is still refused");
+}
+
+#[test]
+fn restoring_always_keeps_what_it_replaces() {
+    let mut r = rig();
+    r.edit(|s| s.dpi_stages[0] = 400); // makes a restore point (the 5-minute timer starts)
+    let backups = r.dir.join("backups");
+    let before = std::fs::read_dir(&backups).unwrap().count();
+    let image = r.soft.read_profile(1).unwrap();
+    let mut s = image.settings();
+    s.dpi_stages[0] = 800;
+    r.soft.restore_profile(1, &image.with_settings(&s).unwrap()).unwrap();
+    assert_eq!(std::fs::read_dir(&backups).unwrap().count(), before + 1, "restore made its own restore point");
+}

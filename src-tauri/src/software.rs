@@ -162,6 +162,8 @@ pub struct Soft {
     /// What the mouse refused on the last apply: sent again next time even if unchanged.
     refused: Refused,
     pub last_error: Option<String>,
+    /// A problem found when loading the settings file, shown once software mode starts.
+    load_note: Option<String>,
     last_attempt: Option<Instant>,
     last_mode_check: Instant,
     /// Set when arming was refused (not a lost connection): no more automatic retries
@@ -196,12 +198,14 @@ struct Refused {
 }
 
 impl Soft {
-    pub fn new(path: PathBuf, backups: PathBuf, store: Store, sink: Arc<dyn InputSink>, emit: Emit) -> Soft {
-        let images = store
+    pub fn new(path: PathBuf, backups: PathBuf, mut store: Store, sink: Arc<dyn InputSink>, emit: Emit) -> Soft {
+        let mut images: BTreeMap<u16, ProfileImage> = store
             .profiles
             .iter()
+            .filter(|(a, _)| ADDRESSES.contains(a))
             .filter_map(|(&a, hex)| Some((a, ProfileImage::from_bytes(&from_hex(hex)?).ok()?)))
             .collect();
+        let load_note = repair(&path, &mut store, &mut images);
         let mut soft = Soft {
             session: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
             path,
@@ -218,6 +222,7 @@ impl Soft {
             applied_dpi: None,
             refused: Refused::default(),
             last_error: None,
+            load_note,
             last_attempt: None,
             last_mode_check: Instant::now(),
             gave_up: false,
@@ -347,8 +352,21 @@ impl Soft {
         if store.active > store.profile_count as u16 {
             store.active = 1;
         }
-        store.macros = m.list_macros().unwrap_or_default();
+        // Macros that can't be read: try again later if the connection dropped, otherwise
+        // start without them and say so.
+        let mut note = None;
+        store.macros = match m.list_macros() {
+            Ok(list) => list,
+            Err(e) if e.drops_connection() => return Err(e),
+            Err(e) => {
+                note = Some(format!("The mouse's macros couldn't be copied ({e}), so software mode started without them."));
+                Vec::new()
+            }
+        };
         self.commit(store, images)?;
+        if note.is_some() {
+            self.last_error = note;
+        }
         self.engine.set_macros(&self.store.macros);
         self.engine.set_settings(self.active_settings().unwrap_or_else(|| template.settings()), true);
         Ok(())
@@ -356,7 +374,7 @@ impl Soft {
 
     /// Takes control of the mouse: host mode, button map and spy, LEDs, then all settings.
     pub fn arm<T: Transport>(&mut self, m: &mut Mouse<T>) -> Result<(), Error> {
-        self.last_error = None;
+        self.last_error = self.load_note.take();
         if !self.seeded() {
             self.seed(m)?;
         }
@@ -657,15 +675,33 @@ impl Soft {
 
     /// Like the onboard save: refused if the stored profile no longer matches `base`.
     pub fn save_profile(&mut self, address: u16, base: &Settings, wanted: &Settings) -> Result<WriteReport, Error> {
+        self.write_settings(address, base, wanted, false)
+    }
+
+    /// `save_profile`; `restore_point` makes a restore point even if one was made recently.
+    fn write_settings(
+        &mut self,
+        address: u16,
+        base: &Settings,
+        wanted: &Settings,
+        restore_point: bool,
+    ) -> Result<WriteReport, Error> {
         let current = self.image(address)?;
         if &current.settings() != base {
             return Err(Error::Refused(
                 "the profile changed since it was loaded. Press Refresh and make your changes again".into(),
             ));
         }
-        for b in wanted.buttons.iter().chain(&wanted.gshift_buttons) {
+        // Only buttons newly pointed at a macro are checked (as onboard), so a macro that
+        // went missing doesn't block saving an unrelated change.
+        let newly = |now: &[Binding], before: &[Binding]| -> Vec<Binding> {
+            now.iter().enumerate().filter(|(i, b)| before.get(*i) != Some(*b)).map(|(_, b)| *b).collect()
+        };
+        let mut added = newly(&wanted.buttons, &base.buttons);
+        added.extend(newly(&wanted.gshift_buttons, &base.gshift_buttons));
+        for b in added {
             if let Binding::Macro { sector, .. } = b {
-                if !self.store.macros.iter().any(|m| m.id == Some(*sector)) {
+                if !self.store.macros.iter().any(|m| m.id == Some(sector)) {
                     return Err(Error::Refused(format!("there's no macro {sector}")));
                 }
             }
@@ -674,8 +710,8 @@ impl Soft {
         let changed = new.diff(&current).len();
         let mut backup_file = None;
         if changed > 0 {
-            let restore_point =
-                self.restore_points.get(&address).map_or(true, |t| t.elapsed() >= RESTORE_POINT_EVERY);
+            let restore_point = restore_point
+                || self.restore_points.get(&address).map_or(true, |t| t.elapsed() >= RESTORE_POINT_EVERY);
             if restore_point {
                 backup_file = Some(backup::save(&self.backups, address, &current)?);
             }
@@ -708,7 +744,8 @@ impl Soft {
         }
         let current = self.image(address)?;
         let base = current.settings();
-        self.save_profile(address, &base, &image.settings())
+        // Always keep what's being replaced, so the restore itself can be undone.
+        self.write_settings(address, &base, &image.settings(), true)
     }
 
     pub fn set_active(&mut self, address: u16) -> Result<(), Error> {
@@ -848,6 +885,40 @@ impl Soft {
         self.engine.set_macros(&self.store.macros);
         Ok(())
     }
+}
+
+/// Fixes a settings file that is valid JSON but incomplete or inconsistent (a profile that
+/// can't be read, counts out of range), so nothing is silently dropped on the next save.
+/// A damaged file is copied aside first. Returns what was fixed, for the page.
+fn repair(path: &Path, store: &mut Store, images: &mut BTreeMap<u16, ProfileImage>) -> Option<String> {
+    // Never copied from the mouse yet: seeding fills everything in.
+    let first = *images.values().next()?;
+    let missing: Vec<u16> = ADDRESSES.iter().copied().filter(|a| !images.contains_key(a)).collect();
+    let count_ok = (1..=ADDRESSES.len() as u8).contains(&store.profile_count);
+    store.profile_count = store.profile_count.clamp(1, ADDRESSES.len() as u8);
+    let active_ok = (1..=store.profile_count as u16).contains(&store.active);
+    if !active_ok {
+        store.active = 1;
+    }
+    if missing.is_empty() && count_ok && active_ok {
+        return None;
+    }
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let aside = path.with_extension(format!("bad-{secs}.json"));
+    let kept = match fs::copy(path, &aside) {
+        Ok(_) => format!("The original file was kept as {}.", aside.display()),
+        Err(_) => String::new(),
+    };
+    if missing.is_empty() {
+        return Some(format!("The app's settings file had a wrong profile count or active profile, so it was corrected. {kept}"));
+    }
+    for &a in &missing {
+        images.insert(a, first);
+    }
+    let list = missing.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", ");
+    Some(format!(
+        "Profile {list} in the app's settings file couldn't be read, so it now starts as a copy of another profile. {kept}"
+    ))
 }
 
 impl Drop for Soft {

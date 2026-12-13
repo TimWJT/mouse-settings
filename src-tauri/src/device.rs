@@ -326,7 +326,9 @@ impl<T: Transport> Mouse<T> {
     /// Writes `new` to `address` after the safety checks, then reads it back.
     ///
     /// `backup` is called with the profile currently on the mouse *before* anything is
-    /// written; if it fails, nothing is written.
+    /// written; if it fails, nothing is written. (The app restores through
+    /// `restore_profile`, which adds the macro check; the tests drive this directly.)
+    #[cfg(test)]
     pub fn write_profile(
         &mut self,
         address: u16,
@@ -388,7 +390,37 @@ impl<T: Transport> Mouse<T> {
             ));
         }
         let new = current.with_settings(wanted)?;
-        // A button newly pointed at a macro must point at one this app wrote, at its start.
+        self.check_new_macro_bindings(base, wanted)?;
+        self.write_profile_checked(address, &current, &new, backup)
+    }
+
+    /// Puts a whole profile backup back, after the same macro check as an edit: a button
+    /// it points at a macro (that the profile on the mouse doesn't already) must point at
+    /// one of this app's macros on the mouse, or the button would run nothing or garbage.
+    pub fn restore_profile(
+        &mut self,
+        address: u16,
+        image: &ProfileImage,
+        backup: impl FnOnce(&ProfileImage) -> Result<String, Error>,
+    ) -> Result<WriteReport, Error> {
+        if !image.crc_ok() {
+            return Err(Error::Refused("that backup fails its checksum".into()));
+        }
+        self.check_writable(address)?;
+        let current = self.read_profile(address)?;
+        self.check_new_macro_bindings(&current.settings(), &image.settings())
+            .map_err(|e| match e {
+                Error::Refused(why) => {
+                    Error::Refused(format!("that backup can't be restored, {why}. Restore or recreate the macro first"))
+                }
+                other => other,
+            })?;
+        self.write_profile_checked(address, &current, image, backup)
+    }
+
+    /// A button newly pointed at a macro (`wanted` vs `base`) must point at one this app
+    /// wrote, at its start.
+    fn check_new_macro_bindings(&mut self, base: &Settings, wanted: &Settings) -> Result<(), Error> {
         let changed_macros: Vec<Binding> = wanted
             .buttons
             .iter()
@@ -397,18 +429,19 @@ impl<T: Transport> Mouse<T> {
             .filter(|(w, b)| w != b)
             .filter_map(|(w, _)| matches!(w, Binding::Macro { .. }).then_some(*w))
             .collect();
-        if !changed_macros.is_empty() {
-            let sectors = self.macro_sectors()?;
-            for b in changed_macros {
-                let Binding::Macro { sector, offset } = b else { continue };
-                let ours = sectors.contains(&sector)
-                    && matches!(self.read_macro_sector(sector)?, Some(SectorKind::Ours(_)));
-                if !ours || offset != CODE_AT {
-                    return Err(Error::Refused(format!("there's no macro at sector {sector}, offset {offset}")));
-                }
+        if changed_macros.is_empty() {
+            return Ok(());
+        }
+        let sectors = self.macro_sectors()?;
+        for b in changed_macros {
+            let Binding::Macro { sector, offset } = b else { continue };
+            let ours = sectors.contains(&sector)
+                && matches!(self.read_macro_sector(sector)?, Some(SectorKind::Ours(_)));
+            if !ours || offset != CODE_AT {
+                return Err(Error::Refused(format!("there's no macro at sector {sector}, offset {offset}")));
             }
         }
-        self.write_profile_checked(address, &current, &new, backup)
+        Ok(())
     }
 
     /// Backs up every enabled profile the app may write (the page's "Backup All") with
