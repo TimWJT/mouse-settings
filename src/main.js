@@ -160,6 +160,8 @@ const state = {
   // The software-mode run the page loaded (0: off). Sent with every change, so the app
   // refuses an edit made before a mode switch instead of saving it to the other mode.
   modeSession: null,
+  // An edit a forced reload replaced before it could be saved (see parkLostEdit), or null.
+  lostEdit: null,
   toast: '',
   toastErr: false,
   toastUndo: null,
@@ -458,6 +460,45 @@ async function switchProfile(addr) {
 function profileName(addr) {
   const i = state.writableSlots.indexOf(addr);
   return i >= 0 ? `Profile ${i + 1}` : `Profile ${addr}`;
+}
+
+/* ---- Edits lost to a forced reload ---- */
+/** Keeps the unsaved edit on screen before a reload the user didn't ask for replaces it
+ *  (software mode switched from the tray, or the mouse changed profile, after its save
+ *  failed). `recoverLostEdit()` puts it back; `dismissLostEdit()` forgets it. */
+function parkLostEdit() {
+  state.lostEdit = {
+    address: state.address,
+    profile: profileName(state.address),
+    software: Boolean(state.software?.enabled),
+    base: clone(state.base),
+    settings: clone(state.settings),
+  };
+}
+
+/** Puts a parked edit back as a new edit (it then saves like any other): only what that
+ *  edit changed, on top of the profile as it is now, in the mode it was made in. */
+async function recoverLostEdit() {
+  const lost = state.lostEdit;
+  if (!lost) return;
+  if (Boolean(state.software?.enabled) !== lost.software) {
+    const want = lost.software ? 'on' : 'off';
+    showToast(`That change was made with software mode ${want}. Turn software mode ${want} to put it back.`, { err: true });
+    return;
+  }
+  if (state.address !== lost.address && !(await switchProfile(lost.address))) return;
+  if (state.address !== lost.address || !state.settings) return;
+  pushHistory();
+  for (const k of Object.keys(lost.settings)) {
+    if (!equal(lost.settings[k], lost.base[k])) state.settings[k] = clone(lost.settings[k]);
+  }
+  state.lostEdit = null;
+  scheduleAutoSave(`Put back your change to ${lost.profile}`);
+}
+
+function dismissLostEdit() {
+  state.lostEdit = null;
+  render();
 }
 
 /* ---- History Stack (Ctrl+Z / Ctrl+Y / Revert All) ---- */
@@ -3074,6 +3115,9 @@ document.addEventListener('click', async e => {
     } catch (err) { showToast(err?.message || String(err), { err: true }); }
     return;
   }
+  // Buttons for a parked edit (state.lostEdit); the page shows them while one is kept.
+  if ('recoverEdit' in btn.dataset) { exclusive(recoverLostEdit); return; }
+  if ('dismissLostEdit' in btn.dataset) { dismissLostEdit(); return; }
   if ('refresh' in btn.dataset) {
     exclusive(async () => {
       if (await settleOrConfirm("Couldn't save your last change. Refresh again to discard it.")) await loadMouse();
@@ -3246,6 +3290,7 @@ listen('software-status', status => {
       // reload replaces them; only one that still didn't save is reported as undone.
       await settleAutoSave();
       const lost = state.settings && state.base && !equal(state.settings, state.base);
+      if (lost) parkLostEdit();
       await loadMouse();
       if (lost) showToast("Your last change couldn't be saved, so it was undone.", { err: true });
     });
@@ -3292,6 +3337,7 @@ listen('profile-changed', payload => {
     if (addr === state.address) return;
     const lost = state.settings && state.base && !equal(state.settings, state.base);
     const from = state.address;
+    if (lost) parkLostEdit();
     await loadProfile(addr);
     if (lost) showToast(`Your last change to ${profileName(from)} couldn't be saved, so it was undone.`, { err: true });
     render();
