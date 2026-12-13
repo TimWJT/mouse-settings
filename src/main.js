@@ -23,9 +23,9 @@ const SLOT_META = [
   { slot: 'Wheel Click',  short: 'MMB',    side: 'top',  def: { kind: 'mouse', button: 3 } },
   { slot: 'G4 (Back)',    short: 'G4',     side: 'side', def: { kind: 'mouse', button: 4 } },
   { slot: 'G5 (Forward)', short: 'G5',     side: 'side', def: { kind: 'mouse', button: 5 } },
-  { slot: 'G8',           short: 'G8',     side: 'top',  def: { kind: 'special', action: 0x03 } },
-  { slot: 'G7',           short: 'G7',     side: 'top',  def: { kind: 'special', action: 0x04 } },
   { slot: 'Sniper',       short: 'Sniper', side: 'side', def: { kind: 'special', action: 0x07 } },
+  { slot: 'G7',           short: 'G7',     side: 'top',  def: { kind: 'special', action: 0x04 } },
+  { slot: 'G8',           short: 'G8',     side: 'top',  def: { kind: 'special', action: 0x03 } },
   { slot: 'G9',           short: 'G9',     side: 'top',  def: { kind: 'special', action: 0x0a } },
   { slot: 'Scroll Right', short: 'Tilt R', side: 'top',  def: { kind: 'special', action: 0x02 } },
   { slot: 'Scroll Left',  short: 'Tilt L', side: 'top',  def: { kind: 'special', action: 0x01 } },
@@ -726,7 +726,7 @@ function studioMouseSvg() {
   const coords = [
     [75, 76], [135, 76], [105, 64],
     [49, 187], [50, 155],
-    [57, 70], [55, 100], [38, 145], [105, 144],
+    [38, 145], [55, 100], [57, 70], [105, 144],
     [118, 64], [92, 64],
   ];
   return `
@@ -1011,7 +1011,7 @@ function renderButtonsMain() {
   const s = state;
   if (s.macroStudio) return renderMacroStudio();
 
-  const leftSlots = [0, 5, 6, 7, 4, 3];
+  const leftSlots = [0, 7, 6, 5, 4, 3];
   const rightSlots = [1, 2, 10, 9, 8];
   const dragging = Boolean(s.dragPayload);
   const hasSel = s.selectedSlot !== null;
@@ -1029,7 +1029,7 @@ function renderButtonsMain() {
     const isOver = s.dropSlot === idx;
     const isDis = b.kind === 'disabled';
     return `
-      <div class="slot-card ${isSel ? 'selected' : ''} ${isDis ? 'is-disabled' : ''} ${isHov ? 'hovered' : ''} ${dragging ? 'drag-ready' : ''} ${isOver ? 'drop-over' : ''} ${idx === 7 ? 'side-start' : ''}"
+      <div class="slot-card ${isSel ? 'selected' : ''} ${isDis ? 'is-disabled' : ''} ${isHov ? 'hovered' : ''} ${dragging ? 'drag-ready' : ''} ${isOver ? 'drop-over' : ''} ${idx === 5 ? 'side-start' : ''}"
            draggable="true" data-drag-slot="${idx}" data-slot="${idx}" data-drop-slot="${idx}" data-hover-slot="${idx}">
         <div class="slot-card-top">
           <span class="slot-name">${esc(meta.slot)}</span>
@@ -2224,8 +2224,7 @@ document.addEventListener('mousedown', e => {
   if (!state.macroStudio && state.tab === 'buttons' && (e.button === 1 || e.button === 3 || e.button === 4)) {
     e.preventDefault();
     const map = { 1: 2, 3: 3, 4: 4 };
-    const el = document.querySelector(`.slot-card[data-slot="${map[e.button]}"]`);
-    if (el) { el.classList.remove('flash'); void el.offsetWidth; el.classList.add('flash'); SFX.tick(); }
+    if (flashSlot(map[e.button])) SFX.tick();
     return;
   }
   if (!state.macroStudio?.recording) return;
@@ -3060,15 +3059,17 @@ listen('app-error', payload => {
   if (payload?.message) showToast(String(payload.message), { err: true });
 });
 
+/** Flashes a button's card and lights up its dot on the mouse picture. True if the card is on screen. */
+function flashSlot(slot) {
+  const els = document.querySelectorAll(`.slot-card[data-slot="${slot}"], [data-mouse-dot="${slot}"]`);
+  els.forEach(el => { el.classList.remove('flash'); void el.getBoundingClientRect(); el.classList.add('flash'); });
+  return els.length > 0;
+}
+
 listen('mouse-button-pressed', payload => {
   const slot = payload?.slot;
   if (typeof slot !== 'number' || !SLOT_META[slot]) return;
-  const card = document.querySelector(`.slot-card[data-slot="${slot}"]`);
-  if (card) {
-    card.classList.remove('flash');
-    void card.offsetWidth;
-    card.classList.add('flash');
-  }
+  flashSlot(slot);
 });
 
 listen('dpi-changed', payload => {
