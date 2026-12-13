@@ -659,3 +659,52 @@ fn real_hand_checks() {
     assert_eq!(m.mode().unwrap(), Mode::Onboard, "mouse handed back");
     eprintln!("Mouse handed back to its onboard profiles.");
 }
+
+#[test]
+fn a_settings_file_that_cant_be_written_leaves_the_app_as_it_was() {
+    let mut r = rig();
+    let base = r.settings();
+    let mut wanted = base.clone();
+    wanted.dpi_stages[0] = 400;
+    // A folder where the temporary file goes makes the write fail.
+    let tmp = r.dir.join("software.json.tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    assert!(r.soft.save_profile(1, &base, &wanted).is_err());
+    assert_eq!(r.settings(), base, "memory still matches the file");
+    assert!(r.soft.set_profile_count(3).is_err());
+    assert_eq!(r.soft.store.profile_count, 1);
+    let m = Macro { id: None, ..ctrl_c() };
+    assert!(r.soft.save_macro(&m).is_err());
+    assert!(r.soft.list_macros().is_empty());
+
+    // Once the file can be written again, the same edit against the same base goes through.
+    std::fs::remove_dir_all(&tmp).unwrap();
+    r.soft.save_profile(1, &base, &wanted).unwrap();
+    assert_eq!(r.settings(), wanted);
+    let store = Store::load(&r.dir.join("software.json")).unwrap();
+    let again = Soft::new(r.dir.join("software.json"), r.dir.join("b"), store, r.sink.clone(), Arc::new(|_: &str, _| {}));
+    assert_eq!(again.read_profile(1).unwrap().settings(), wanted);
+}
+
+#[test]
+fn a_live_setting_the_mouse_refused_is_sent_again_next_time() {
+    let mut r = rig();
+    let breathing = Lighting::Breathing { color: [0, 0, 255], period_ms: 4000, brightness: 50 };
+    let before = r.sim().dpi;
+    r.sim().refuse_dpi_once = true;
+    r.sim().refuse_zone_once = Some(1);
+    r.sim().zone_effects.clear();
+    r.edit(|s| {
+        s.dpi_stages[s.default_stage as usize] = 1600;
+        s.lighting[0] = breathing.clone();
+        s.lighting[1] = breathing.clone();
+    });
+    assert_eq!(r.sim().dpi, before, "refused");
+    assert_eq!(r.sim().zone_effects.iter().map(|z| z.0).collect::<Vec<_>>(), vec![0], "zone 1 refused");
+
+    // An unrelated edit later: the refused DPI and zone go again, zone 0 isn't resent.
+    r.sim().zone_effects.clear();
+    r.edit(|s| s.report_rate_hz = Some(1000));
+    assert_eq!(r.sim().dpi, 1600);
+    assert_eq!(r.sim().zone_effects.iter().map(|z| z.0).collect::<Vec<_>>(), vec![1]);
+}

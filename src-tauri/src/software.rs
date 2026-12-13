@@ -14,6 +14,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -49,6 +50,10 @@ const RESTORE_POINT_EVERY: Duration = Duration::from_secs(5 * 60);
 const MODE_CHECK: Duration = Duration::from_secs(3);
 
 pub type Emit = Arc<dyn Fn(&str, serde_json::Value) + Send + Sync>;
+
+/// Gives each software-mode run its own number (0 means software mode is off), so a page
+/// edit made in one run can't be saved into another after the mode was switched.
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 
 /// The app's own settings file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,6 +143,8 @@ impl Store {
 }
 
 pub struct Soft {
+    /// This run's number (see `NEXT_SESSION`).
+    pub session: u64,
     path: PathBuf,
     backups: PathBuf,
     pub store: Store,
@@ -152,6 +159,8 @@ pub struct Soft {
     leds: Vec<Vec<u16>>,
     applied: Option<Settings>,
     applied_dpi: Option<u16>,
+    /// What the mouse refused on the last apply: sent again next time even if unchanged.
+    refused: Refused,
     pub last_error: Option<String>,
     last_attempt: Option<Instant>,
     last_mode_check: Instant,
@@ -174,6 +183,16 @@ pub struct Status {
     pub armed: bool,
     pub last_error: Option<String>,
     pub supported: bool,
+    /// Which software-mode run this is (0 when off). The page sends it back with each change.
+    pub session: u64,
+}
+
+/// Live settings the mouse refused (not a lost connection), retried on the next apply.
+#[derive(Default)]
+struct Refused {
+    rate: bool,
+    map: bool,
+    zones: Vec<usize>,
 }
 
 impl Soft {
@@ -184,6 +203,7 @@ impl Soft {
             .filter_map(|(&a, hex)| Some((a, ProfileImage::from_bytes(&from_hex(hex)?).ok()?)))
             .collect();
         let mut soft = Soft {
+            session: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
             path,
             backups,
             store,
@@ -196,6 +216,7 @@ impl Soft {
             leds: Vec::new(),
             applied: None,
             applied_dpi: None,
+            refused: Refused::default(),
             last_error: None,
             last_attempt: None,
             last_mode_check: Instant::now(),
@@ -212,7 +233,13 @@ impl Soft {
     }
 
     pub fn status(&self) -> Status {
-        Status { enabled: true, armed: self.armed, last_error: self.last_error.clone(), supported: cfg!(windows) }
+        Status {
+            enabled: true,
+            armed: self.armed,
+            last_error: self.last_error.clone(),
+            supported: cfg!(windows),
+            session: self.session,
+        }
     }
 
     fn emit_status(&self) {
@@ -259,9 +286,21 @@ impl Soft {
         self.images.get(&self.store.active).map(|i| i.settings())
     }
 
-    fn persist(&mut self) -> Result<(), Error> {
-        self.store.profiles = self.images.iter().map(|(&a, i)| (a, to_hex(i.bytes()))).collect();
-        self.store.save(&self.path)
+    /// Writes `store` with `images` to the file and only then makes them the app's own, so
+    /// a failed write leaves the running app matching the file.
+    fn commit(&mut self, mut store: Store, images: BTreeMap<u16, ProfileImage>) -> Result<(), Error> {
+        store.profiles = images.iter().map(|(&a, i)| (a, to_hex(i.bytes()))).collect();
+        store.save(&self.path)?;
+        self.store = store;
+        self.images = images;
+        Ok(())
+    }
+
+    /// `commit` with the store changed by `change` (profile images unchanged).
+    fn commit_store(&mut self, change: impl FnOnce(&mut Store)) -> Result<(), Error> {
+        let mut store = self.store.clone();
+        change(&mut store);
+        self.commit(store, self.images.clone())
     }
 
     /// True when it's time to try connecting again.
@@ -302,16 +341,17 @@ impl Soft {
         for a in ADDRESSES {
             images.entry(a).or_insert(template);
         }
-        self.images = images;
-        self.store.profile_count = enabled.clamp(1, ADDRESSES.len() as u8);
-        self.store.active = if ADDRESSES.contains(&info.current_profile) { info.current_profile } else { 1 };
-        if self.store.active > self.store.profile_count as u16 {
-            self.store.active = 1;
+        let mut store = self.store.clone();
+        store.profile_count = enabled.clamp(1, ADDRESSES.len() as u8);
+        store.active = if ADDRESSES.contains(&info.current_profile) { info.current_profile } else { 1 };
+        if store.active > store.profile_count as u16 {
+            store.active = 1;
         }
-        self.store.macros = m.list_macros().unwrap_or_default();
+        store.macros = m.list_macros().unwrap_or_default();
+        self.commit(store, images)?;
         self.engine.set_macros(&self.store.macros);
         self.engine.set_settings(self.active_settings().unwrap_or_else(|| template.settings()), true);
-        self.persist()
+        Ok(())
     }
 
     /// Takes control of the mouse: host mode, button map and spy, LEDs, then all settings.
@@ -347,6 +387,7 @@ impl Soft {
         self.engine.reset_held();
         self.applied = None;
         self.applied_dpi = None;
+        self.refused = Refused::default();
         self.armed = true;
         self.last_mode_check = Instant::now();
         self.apply(m)?;
@@ -361,43 +402,49 @@ impl Soft {
     pub fn apply<T: Transport>(&mut self, m: &mut Mouse<T>) -> Result<(), Error> {
         let Some(s) = self.engine.settings().cloned() else { return Ok(()) };
         let old = self.applied.clone();
+        // Anything refused last time is sent again; anything refused now waits for next time.
+        let retry = std::mem::take(&mut self.refused);
+        let mut refused = Refused::default();
         let mut problems: Vec<String> = Vec::new();
-        let mut check = |r: Result<(), Error>| -> Result<(), Error> {
+        // Ok(true): the mouse took it. Ok(false): refused (recorded, the rest still applies).
+        let mut check = |r: Result<(), Error>| -> Result<bool, Error> {
             match r {
                 Err(e) if e.drops_connection() => Err(e),
                 Err(e) => {
                     problems.push(e.to_string());
-                    Ok(())
+                    Ok(false)
                 }
-                Ok(()) => Ok(()),
+                Ok(()) => Ok(true),
             }
         };
-        if old.as_ref().map(|o| o.report_rate_hz) != Some(s.report_rate_hz) {
+        if retry.rate || old.as_ref().map(|o| o.report_rate_hz) != Some(s.report_rate_hz) {
             if let Some(ms) = s.report_rate_hz.and_then(|hz| u8::try_from(1000 / hz.max(1)).ok()) {
-                check(m.set_report_interval(ms))?;
+                refused.rate = !check(m.set_report_interval(ms))?;
             }
         }
-        if old.as_ref().map_or(true, |o| o.buttons != s.buttons || o.gshift_buttons != s.gshift_buttons) {
+        if retry.map || old.as_ref().map_or(true, |o| o.buttons != s.buttons || o.gshift_buttons != s.gshift_buttons) {
             if let Some(orig) = self.orig_map.clone() {
                 let map = self.engine.button_map(&orig);
-                check(m.set_spy_map(&map))?;
+                refused.map = !check(m.set_spy_map(&map))?;
             }
         }
         for (zone, light) in s.lighting.iter().enumerate() {
-            if old.as_ref().and_then(|o| o.lighting.get(zone)) == Some(light) {
+            if !retry.zones.contains(&zone) && old.as_ref().and_then(|o| o.lighting.get(zone)) == Some(light) {
                 continue;
             }
             if let Some(effects) = self.leds.get(zone) {
-                check(m.set_zone_lighting(zone as u8, effects, light))?;
+                if !check(m.set_zone_lighting(zone as u8, effects, light))? {
+                    refused.zones.push(zone);
+                }
             }
         }
         if let Some(dpi) = self.engine.current_dpi() {
-            if self.applied_dpi != Some(dpi) {
-                check(m.set_dpi(dpi))?;
+            if self.applied_dpi != Some(dpi) && check(m.set_dpi(dpi))? {
                 self.applied_dpi = Some(dpi);
             }
         }
         self.applied = Some(s);
+        self.refused = refused;
         if !problems.is_empty() {
             self.last_error = Some(problems.join(" "));
             self.emit_status();
@@ -421,8 +468,11 @@ impl Soft {
 
     /// Records whether software mode is on in the app's file.
     pub fn save_enabled(&mut self, on: bool) -> Result<(), Error> {
-        self.store.software_mode = on;
-        self.store.save(&self.path)
+        let mut store = self.store.clone();
+        store.software_mode = on;
+        store.save(&self.path)?;
+        self.store = store;
+        Ok(())
     }
 
     /// Gives the mouse back: stops macros, restores the button map, LEDs and onboard mode.
@@ -624,12 +674,17 @@ impl Soft {
         let changed = new.diff(&current).len();
         let mut backup_file = None;
         if changed > 0 {
-            if self.restore_points.get(&address).map_or(true, |t| t.elapsed() >= RESTORE_POINT_EVERY) {
+            let restore_point =
+                self.restore_points.get(&address).map_or(true, |t| t.elapsed() >= RESTORE_POINT_EVERY);
+            if restore_point {
                 backup_file = Some(backup::save(&self.backups, address, &current)?);
+            }
+            let mut images = self.images.clone();
+            images.insert(address, new);
+            self.commit(self.store.clone(), images)?;
+            if restore_point {
                 self.restore_points.insert(address, Instant::now());
             }
-            self.images.insert(address, new);
-            self.persist()?;
             if address == self.store.active {
                 let (old, now) = (current.settings(), new.settings());
                 let differs = |a: &[Binding], b: &[Binding], i: usize| a.get(i) != b.get(i);
@@ -661,23 +716,35 @@ impl Soft {
             return Err(Error::Refused(format!("profile {address} is switched off")));
         }
         let s = self.image(address)?.settings();
-        self.store.active = address;
-        self.persist()?;
+        self.commit_store(|store| store.active = address)?;
+        self.switched_to(address, s);
+        Ok(())
+    }
+
+    /// After `address` became the active profile in the file: runs its settings.
+    fn switched_to(&mut self, address: u16, s: Settings) {
         self.release_everything();
         self.engine.set_settings(s, true);
         (self.emit)("profile-changed", json!({ "address": address }));
-        Ok(())
     }
 
     pub fn set_profile_count(&mut self, count: u8) -> Result<(), Error> {
         if !(1..=ADDRESSES.len() as u8).contains(&count) {
             return Err(Error::Invalid(format!("Use 1 to {} profiles", ADDRESSES.len())));
         }
-        self.store.profile_count = count;
-        if self.store.active > count as u16 {
-            self.set_active(1)?;
+        // Switching off the active profile moves to profile 1, in the same file write.
+        let to_first = self.store.active > count as u16;
+        let first = if to_first { Some(self.image(1)?.settings()) } else { None };
+        self.commit_store(|store| {
+            store.profile_count = count;
+            if to_first {
+                store.active = 1;
+            }
+        })?;
+        if let Some(s) = first {
+            self.switched_to(1, s);
         }
-        self.persist()
+        Ok(())
     }
 
     /// `info` from the mouse, with the app's profiles in place of the onboard ones.
@@ -722,10 +789,12 @@ impl Soft {
             return Ok(saved);
         }
         self.backup_macro(id)?;
-        self.store.macros.retain(|x| x.id != Some(id));
-        self.store.macros.push(saved.clone());
-        self.store.macros.sort_by_key(|x| x.id);
-        self.persist()?;
+        let kept = saved.clone();
+        self.commit_store(|store| {
+            store.macros.retain(|x| x.id != Some(id));
+            store.macros.push(kept);
+            store.macros.sort_by_key(|x| x.id);
+        })?;
         self.stop_slots(self.slots_running(id));
         self.engine.set_macros(&self.store.macros);
         Ok(saved)
@@ -752,8 +821,7 @@ impl Soft {
             )));
         }
         let file = self.backup_macro(id)?;
-        self.store.macros.retain(|x| x.id != Some(id));
-        self.persist()?;
+        self.commit_store(|store| store.macros.retain(|x| x.id != Some(id)))?;
         self.engine.set_macros(&self.store.macros);
         Ok(file)
     }
@@ -771,10 +839,11 @@ impl Soft {
         }
         let m = macros::decode_sector(id, bytes).ok_or_else(|| Error::Refused("that backup isn't a macro this app wrote".into()))?;
         self.backup_macro(id)?;
-        self.store.macros.retain(|x| x.id != Some(id));
-        self.store.macros.push(m);
-        self.store.macros.sort_by_key(|x| x.id);
-        self.persist()?;
+        self.commit_store(|store| {
+            store.macros.retain(|x| x.id != Some(id));
+            store.macros.push(m);
+            store.macros.sort_by_key(|x| x.id);
+        })?;
         self.stop_slots(self.slots_running(id));
         self.engine.set_macros(&self.store.macros);
         Ok(())

@@ -8,12 +8,12 @@
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::device::{Mode, Mouse};
 use crate::error::Error;
 use crate::hidpp::Transport;
-use crate::software::Soft;
+use crate::software::{Emit, Soft};
 
 pub type Opener = fn() -> Result<Box<dyn Transport>, Error>;
 type Job = Box<dyn FnOnce(&mut Session) + Send>;
@@ -24,6 +24,18 @@ type Connected = Mouse<Box<dyn Transport>>;
 const EVENT_POLL_MS: i32 = 4;
 /// Idle wait while software mode waits for the mouse to be plugged in.
 const IDLE_WAIT: Duration = Duration::from_millis(500);
+/// How often watching retries a mouse that is unplugged or refused the spy.
+const WATCH_RETRY: Duration = Duration::from_secs(3);
+
+/// Onboard mode (software mode off): the app only listens. The button spy reports presses
+/// so the page can light up the pressed button; it changes nothing about what the buttons
+/// do (that's `setButtonMap`, which is never touched here).
+pub struct Watch {
+    emit: Emit,
+    spying: bool,
+    held: u16,
+    next_try: Instant,
+}
 
 /// The worker's state: an open connection (or none until needed) and software mode.
 pub struct Session {
@@ -39,6 +51,8 @@ pub struct Session {
     wakes: bool,
     /// Set when the app drops the `Worker`: end the loop.
     stop: bool,
+    /// Listen-only button presses while software mode is off.
+    watch: Option<Watch>,
 }
 
 impl Session {
@@ -69,6 +83,9 @@ impl Session {
     pub fn disconnect(&mut self) {
         self.mouse = None;
         self.wakes = false;
+        if let Some(w) = self.watch.as_mut() {
+            w.spying = false;
+        }
         if let Some(soft) = self.soft.as_mut() {
             soft.lost();
         }
@@ -76,7 +93,15 @@ impl Session {
 
     /// Takes software mode out of the session, giving the mouse back first.
     pub fn stop_software(&mut self) -> Result<(), Error> {
-        let Some(mut soft) = self.soft.take() else { return Ok(()) };
+        let Some(mut soft) = self.soft.take() else {
+            self.end_watch();
+            return Ok(());
+        };
+        // Disarming stops the spy: watching starts it again on its next tick.
+        if let Some(w) = self.watch.as_mut() {
+            w.spying = false;
+            w.next_try = Instant::now();
+        }
         let mut result = match self.mouse.as_mut() {
             Some(m) if soft.armed => soft.disarm(m),
             _ => Ok(()),
@@ -103,9 +128,80 @@ impl Session {
         result
     }
 
+    /// Stops watching's button spy (app quitting). Software mode, if on, owns the spy.
+    pub fn end_watch(&mut self) {
+        if let (Some(w), Some(m), None) = (self.watch.as_mut(), self.mouse.as_mut(), self.soft.as_ref()) {
+            if w.spying {
+                let _ = m.stop_spy();
+                w.spying = false;
+            }
+        }
+        self.watch = None;
+    }
+
+    /// Onboard mode: start the spy if needed, then pass each newly pressed button to the page.
+    fn tick_watch(&mut self) {
+        let Some(w) = self.watch.as_mut() else { return };
+        if !w.spying {
+            if Instant::now() < w.next_try {
+                return;
+            }
+            w.next_try = Instant::now() + WATCH_RETRY;
+            if self.mouse.is_none() && crate::hidpp::transport::g502_plugged_in() == Some(false) {
+                return;
+            }
+            let started = (|| {
+                self.connect()?;
+                let m = self.mouse.as_mut().unwrap();
+                m.hidpp.drain()?;
+                m.start_spy()
+            })();
+            let w = self.watch.as_mut().unwrap();
+            match started {
+                Ok(()) => {
+                    w.spying = true;
+                    w.held = 0;
+                }
+                Err(e) if e.drops_connection() => self.disconnect(),
+                Err(_) => {}
+            }
+            return;
+        }
+        let (Some(w), Some(m)) = (self.watch.as_mut(), self.mouse.as_mut()) else { return };
+        let poll = if self.wakes { 0 } else { EVENT_POLL_MS };
+        let mut wait = poll;
+        loop {
+            match m.hidpp.next_event(wait) {
+                Ok(Some(r)) => {
+                    wait = 0;
+                    if let Some(held) = m.spy_event(&r) {
+                        let pressed = held & !w.held;
+                        w.held = held;
+                        for slot in (0..16).filter(|b| pressed & (1 << b) != 0) {
+                            (w.emit)("mouse-button-pressed", serde_json::json!({ "slot": slot }));
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    if e.drops_connection() {
+                        self.disconnect();
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
     fn wait(&self) -> Option<Duration> {
         match &self.soft {
-            None => None,
+            // Watching: woken by the mouse, or polled/retried.
+            None => match &self.watch {
+                None => None,
+                Some(w) if w.spying && self.mouse.is_some() && self.wakes => None,
+                Some(w) if w.spying && self.mouse.is_some() => Some(Duration::ZERO),
+                Some(w) => Some(w.next_try.saturating_duration_since(Instant::now()).max(Duration::from_millis(50))),
+            },
             // Woken by the mouse: sleep until a held button's repeat or the next check.
             Some(s) if s.armed && self.mouse.is_some() && self.wakes => Some(s.until_next_timer()),
             Some(s) if s.armed && self.mouse.is_some() => Some(Duration::ZERO),
@@ -152,7 +248,14 @@ impl Session {
 
     /// Software mode's background work: connect and arm, or read button events.
     fn tick(&mut self) {
-        let Some(soft) = self.soft.as_mut() else { return };
+        let Some(soft) = self.soft.as_mut() else {
+            self.tick_watch();
+            return;
+        };
+        // Software mode owns the spy while it's on.
+        if let Some(w) = self.watch.as_mut() {
+            w.spying = false;
+        }
         if !(soft.armed && self.mouse.is_some()) {
             if soft.due() {
                 self.arm_software();
@@ -208,13 +311,15 @@ impl Drop for Worker {
 }
 
 impl Worker {
-    pub fn spawn(open: Opener, soft: Option<Soft>, note: Option<String>) -> Worker {
+    /// `watch`: with software mode off, light up pressed buttons on the page through it.
+    pub fn spawn(open: Opener, soft: Option<Soft>, note: Option<String>, watch: Option<Emit>) -> Worker {
         let (jobs, inbox) = mpsc::channel::<Job>();
         let wake = jobs.clone();
         thread::Builder::new()
             .name("g502-usb".into())
             .spawn(move || {
-                let mut session = Session { open, mouse: None, soft, note, wake, wakes: false, stop: false };
+                let watch = watch.map(|emit| Watch { emit, spying: false, held: 0, next_try: Instant::now() });
+                let mut session = Session { open, mouse: None, soft, note, wake, wakes: false, stop: false, watch };
                 // Arm straight away, so the page's first questions see software mode.
                 if catch_unwind(AssertUnwindSafe(|| session.tick())).is_err() {
                     session.disconnect();
@@ -245,6 +350,7 @@ impl Worker {
                     }
                 }
                 let _ = session.stop_software();
+                session.end_watch();
             })
             .expect("failed to start the USB worker thread");
         Worker { jobs }
@@ -279,11 +385,28 @@ impl Worker {
         S: FnOnce(&mut Soft, Option<&mut Connected>) -> Result<R, Error> + Send + 'static,
         M: FnOnce(&mut Connected) -> Result<R, Error> + Send + 'static,
     {
+        self.soft_or_mouse_in(None, soft_f, mouse_f).await
+    }
+
+    /// `soft_or_mouse` for a change the page made: refused, with nothing written, when
+    /// `session` (the software-mode run the page loaded, 0 for off) isn't the current one,
+    /// so an edit can't land in the other mode's profiles after a switch from the tray.
+    pub async fn soft_or_mouse_in<R, S, M>(&self, session: Option<u64>, soft_f: S, mouse_f: M) -> Result<R, Error>
+    where
+        R: Send + 'static,
+        S: FnOnce(&mut Soft, Option<&mut Connected>) -> Result<R, Error> + Send + 'static,
+        M: FnOnce(&mut Connected) -> Result<R, Error> + Send + 'static,
+    {
         let (reply, answer) = tokio::sync::oneshot::channel();
-        self.send(Box::new(move |session| {
-            let result = match session.soft.as_mut() {
-                Some(soft) => soft_f(soft, session.mouse.as_mut()),
-                None => with_mouse(session, |m, _| mouse_f(m)),
+        self.send(Box::new(move |s| {
+            let now = s.soft.as_ref().map_or(0, |x| x.session);
+            let result = match (session, s.soft.as_mut()) {
+                (Some(wanted), _) if wanted != now => Err(Error::Refused(
+                    "software mode was switched while this change was waiting, so it wasn't saved. Make it again"
+                        .into(),
+                )),
+                (_, Some(soft)) => soft_f(soft, s.mouse.as_mut()),
+                (_, None) => with_mouse(s, |m, _| mouse_f(m)),
             };
             let _ = reply.send(result);
         }))?;

@@ -315,7 +315,7 @@ fn worker_reconnects_once_when_stale_handle_fails_during_drain() {
         Ok(Box::new(StaleOnSecondJob { first_handle: n == 0, inner: MockMouse::new() }))
     }
 
-    let worker = Worker::spawn(open, None, None);
+    let worker = Worker::spawn(open, None, None, None);
     tauri::async_runtime::block_on(async {
         assert_eq!(worker.run_with(|m, _| m.protocol_version()).await.unwrap(), "4.2");
         assert_eq!(OPENS.load(Ordering::SeqCst), 1);
@@ -537,4 +537,48 @@ fn a_macro_backup_restores_only_into_an_empty_or_our_sector() {
 fn a_sector_0_binding_is_not_a_macro() {
     assert!(matches!(Binding::decode([0x00, 0x00, 0x00, 0x30]), Binding::Raw { .. }));
     assert_eq!(Binding::decode([0x00, 0x06, 0x00, 0x30]), Binding::Macro { sector: 6, offset: 0x30 });
+}
+
+// ---- Page changes are tied to the mode they were made in ----
+
+#[test]
+fn a_change_made_before_a_mode_switch_is_refused_not_redirected() {
+    use crate::software::{Soft, Store};
+    use crate::worker::Worker;
+    fn open() -> Result<Box<dyn Transport>, Error> {
+        Ok(Box::new(MockMouse::new()))
+    }
+    let dir = std::env::temp_dir().join(format!("ms-session-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let soft = || {
+        Soft::new(
+            dir.join("software.json"),
+            dir.join("backups"),
+            Store::default(),
+            std::sync::Arc::new(crate::input::NoInput),
+            std::sync::Arc::new(|_: &str, _| {}),
+        )
+    };
+    let first = soft();
+    let run = first.session;
+    assert_ne!(run, 0);
+    let worker = Worker::spawn(open, Some(first), None, None);
+    tauri::async_runtime::block_on(async {
+        let route = |session: Option<u64>| worker.soft_or_mouse_in(session, |_, _| Ok("soft"), |_| Ok("mouse"));
+        assert_eq!(route(Some(run)).await.unwrap(), "soft");
+        assert_eq!(route(None).await.unwrap(), "soft", "no session: routed as before");
+        assert!(route(Some(0)).await.is_err(), "an onboard edit never lands in software mode");
+
+        worker.session(|s| s.stop_software()).await.unwrap();
+        assert!(route(Some(run)).await.is_err(), "a software edit never lands onboard");
+        assert_eq!(route(Some(0)).await.unwrap(), "mouse");
+
+        // Off and on again is a new run: the old run's edit is still refused.
+        let second = soft();
+        let next = second.session;
+        worker.session(move |s| Ok(s.soft = Some(second))).await.unwrap();
+        assert!(route(Some(run)).await.is_err());
+        assert_eq!(route(Some(next)).await.unwrap(), "soft");
+        worker.session(|s| s.stop_software()).await.unwrap();
+    });
 }

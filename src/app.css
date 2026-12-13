@@ -1220,3 +1220,16 @@ input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
   gap: 14px;
   text-align: center;
 }
+
+/* Renaming a macro in the list */
+.macro-rename {
+  width: 100%;
+  min-width: 0;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--bg-canvas);
+  color: var(--t1);
+  font: inherit;
+  outline: 1px solid var(--a);
+}
+.macro-name { cursor: text; }

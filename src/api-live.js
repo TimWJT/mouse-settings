@@ -7,18 +7,20 @@ export function makeLiveApi(invoke) {
   return {
     mouseInfo: () => invoke('mouse_info'),
     readProfile: address => invoke('read_profile', { address }),
-    saveProfile: (address, base, settings) => invoke('save_profile', { address, base, settings }),
+    // `session` on a change: the software-mode run the page loaded (`softwareStatus().session`,
+    // 0 = off). The app refuses the change, writing nothing, if the mode was switched since.
+    saveProfile: (address, base, settings, session) => invoke('save_profile', { address, base, settings, session: session ?? null }),
     setOnboardMode: onboard => invoke('set_onboard_mode', { onboard }),
     setCurrentProfile: address => invoke('set_current_profile', { address }),
     listBackups: () => invoke('list_backups'),
-    restoreBackup: file => invoke('restore_backup', { file }),
+    restoreBackup: (file, session) => invoke('restore_backup', { file, session: session ?? null }),
     listMacros: () => invoke('list_macros'),
     /** `macro.id` is null for a new macro; returns the macro as stored, with its id (its sector). */
-    saveMacro: macro => invoke('save_macro', { macroDef: macro }),
-    deleteMacro: id => invoke('delete_macro', { id }),
+    saveMacro: (macro, session) => invoke('save_macro', { macroDef: macro, session: session ?? null }),
+    deleteMacro: (id, session) => invoke('delete_macro', { id, session: session ?? null }),
     listMacroBackups: () => invoke('list_macro_backups'),
-    restoreMacroBackup: file => invoke('restore_macro_backup', { file }),
-    /** Software mode: `{ enabled, armed, lastError, supported }`. */
+    restoreMacroBackup: (file, session) => invoke('restore_macro_backup', { file, session: session ?? null }),
+    /** Software mode: `{ enabled, armed, lastError, supported, session }` (session 0 = off). */
     softwareStatus: () => invoke('software_status'),
     /** Turns software mode on/off (off = the mouse runs its onboard profiles). Returns the status. */
     setSoftwareMode: enabled => invoke('set_software_mode', { enabled }),

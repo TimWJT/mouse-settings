@@ -32,6 +32,10 @@ pub struct MockMouse {
     pub unplugged: bool,
     /// When set, memoryWriteEnd fails with a hardware error after storing nothing.
     pub fail_write_end: bool,
+    /// When set, the next setDpi is refused (invalid argument) and changes nothing.
+    pub refuse_dpi_once: bool,
+    /// When set, the next setZoneEffect for this zone is refused and changes nothing.
+    pub refuse_zone_once: Option<u8>,
     write_target: Option<u16>,
     write_buf: Vec<u8>,
     outbox: VecDeque<Report>,
@@ -73,6 +77,8 @@ impl MockMouse {
             reloads: 0,
             unplugged: false,
             fail_write_end: false,
+            refuse_dpi_once: false,
+            refuse_zone_once: None,
             write_target: None,
             write_buf: Vec::new(),
             outbox: VecDeque::new(),
@@ -216,6 +222,11 @@ impl Transport for MockMouse {
                 }
                 _ => self.error(req, 0x02),
             },
+            (INDEX_DPI, 3) if std::mem::take(&mut self.refuse_dpi_once) => self.error(req, 0x02),
+            (INDEX_LEDS, 3) if self.refuse_zone_once == Some(p[0]) => {
+                self.refuse_zone_once = None;
+                self.error(req, 0x02);
+            }
             (INDEX_DPI, 3) if p[0] == 0 => {
                 self.dpi = u16at(1);
                 self.reply(req, &[]);

@@ -33,16 +33,16 @@ const macro = {
   steps: [{ kind: 'keyDown', modifiers: 1, code: 6 }, { kind: 'delay', ms: 30 }, { kind: 'keyUp', modifiers: 1, code: 6 }],
 };
 const sampleArgs = {
-  readProfile: [1], saveProfile: [1, {}, {}], setOnboardMode: [true], setCurrentProfile: [1],
-  restoreBackup: ['profile-1-1.bin'], saveMacro: [macro], deleteMacro: [6], restoreMacroBackup: ['macro-6-1.bin'],
+  readProfile: [1], saveProfile: [1, {}, {}, 3], setOnboardMode: [true], setCurrentProfile: [1],
+  restoreBackup: ['profile-1-1.bin', 3], saveMacro: [macro, 3], deleteMacro: [6, 3], restoreMacroBackup: ['macro-6-1.bin', 3],
   setSoftwareMode: [true], setProfileCount: [2], setAutostart: [true],
 };
 
-const jsType = { u8: 'number', u16: 'number', bool: 'boolean', String: 'string', Settings: 'object', Macro: 'object' };
+const jsType = { u8: 'number', u16: 'number', bool: 'boolean', String: 'string', Settings: 'object', Macro: 'object', 'Option<u64>': 'number' };
 
 test('main.rs parses into commands', () => {
   ok(Object.keys(commands).length >= 12, Object.keys(commands).join(','));
-  assertEquals(commands.save_macro, { macroDef: 'Macro' });
+  assertEquals(commands.save_macro, { macroDef: 'Macro', session: 'Option<u64>' });
 });
 
 test('every live API call matches a registered Rust command and its arguments', () => {
@@ -66,6 +66,12 @@ test('every Rust command is used by the page', () => {
   const used = new Set();
   for (const [fn, call] of Object.entries(api)) { calls.length = 0; call(...(sampleArgs[fn] ?? [])); used.add(calls[0].cmd); }
   assertEquals(handler.filter(c => !used.has(c)), []);
+});
+
+test('changes without a known mode run send session: null (serde reads it as None)', () => {
+  calls.length = 0;
+  api.saveProfile(1, {}, {});
+  assertEquals(calls[0].args.session, null);
 });
 
 test('macro payloads have the shape serde expects', () => {

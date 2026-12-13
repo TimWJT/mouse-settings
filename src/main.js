@@ -157,6 +157,9 @@ const state = {
   selectedZone: 0,
   showRaw: false,
   saveState: 'saved', // 'saved' | 'saving' | 'error'
+  // The software-mode run the page loaded (0: off). Sent with every change, so the app
+  // refuses an edit made before a mode switch instead of saving it to the other mode.
+  modeSession: null,
   toast: '',
   toastErr: false,
   toastUndo: null,
@@ -243,6 +246,10 @@ const SFX = {
     lastTickSfx = now;
     if (state.sfxClick) playTone(410, 310, 0.015, 0.016);
   },
+  // Drag and drop: picked up, over a place it can go, let go somewhere it can't.
+  pick() { if (state.sfxClick) playTone(240, 330, 0.04, 0.03); },
+  over() { if (state.sfxClick) playTone(400, 430, 0.02, 0.018); },
+  cancel() { if (state.sfxClick) playTone(300, 190, 0.06, 0.026); },
   rec(on) { if (!state.sfxClick) return; on ? playTone(340, 420, 0.055, 0.034) : playTone(380, 280, 0.055, 0.032); },
 };
 
@@ -274,8 +281,13 @@ function scheduleAutoSave(toastMsg, undoFn = null) {
   }
   state.saveState = 'saving';
   render();
+  armAutoSave();
+}
+
+/** (Re)starts the wait before saving; `autoSaveTimer` is null once it has fired. */
+function armAutoSave() {
   clearTimeout(autoSaveTimer);
-  autoSaveTimer = setTimeout(() => flushAutoSave(), autoSaveDelay());
+  autoSaveTimer = setTimeout(() => { autoSaveTimer = null; flushAutoSave(); }, autoSaveDelay());
 }
 
 /** Software mode saves to a file, so it saves quickly. Onboard mode writes the mouse's
@@ -287,19 +299,20 @@ function autoSaveDelay() {
 async function flushAutoSave({ fromSettle = false } = {}) {
   if (state.readOnly) return true;
   if (busy && !fromSettle) {
-    clearTimeout(autoSaveTimer);
-    autoSaveTimer = setTimeout(() => flushAutoSave(), autoSaveDelay());
+    armAutoSave();
     return false;
   }
   if (!state.settings || !state.base) return true;
+  // A write is running: decide after it finishes, against what it saved (checking now
+  // against the old base would call an edit that was changed back "saved" too early).
+  if (saveInFlight) {
+    saveQueued = true;
+    return false;
+  }
   if (equal(state.settings, state.base)) {
     state.saveState = 'saved';
     render();
     return true;
-  }
-  if (saveInFlight) {
-    saveQueued = true;
-    return false;
   }
   saveInFlight = true;
   let ok = false;
@@ -307,14 +320,17 @@ async function flushAutoSave({ fromSettle = false } = {}) {
   const baseSnap = clone(state.base);
   const nextSnap = clone(state.settings);
   try {
-    await api.saveProfile(addr, baseSnap, nextSnap);
+    await api.saveProfile(addr, baseSnap, nextSnap, state.modeSession);
     // Another profile may have been loaded while this write ran; its base is not ours to touch.
     if (state.address === addr) {
       state.base = nextSnap;
-      state.saveState = 'saved';
+      if (equal(state.settings, nextSnap)) state.saveState = 'saved';
+      // Edited again while this write ran: save that too, now if no wait is pending
+      // (a pending wait saves it when it ends, so dragging still writes only at the end).
+      else if (!autoSaveTimer) saveQueued = true;
     }
     ok = true;
-    state.backups = await api.listBackups().catch(() => state.backups);
+    api.listBackups().then(b => { state.backups = b; render(); }).catch(() => {});
   } catch (err) {
     if (state.address === addr) state.saveState = 'error';
     showToast(err?.message || String(err), { err: true });
@@ -327,7 +343,8 @@ async function flushAutoSave({ fromSettle = false } = {}) {
     render();
     if (saveQueued) {
       saveQueued = false;
-      flushAutoSave({ fromSettle });
+      // Carries on this save, so it runs even while another action holds `busy`.
+      flushAutoSave({ fromSettle: true });
     }
   }
   return ok;
@@ -341,12 +358,16 @@ async function cancelAutoSave() {
   while (saveInFlight) await new Promise(r => setTimeout(r, 25));
 }
 
-/** Writes any pending edit now and waits for every write to finish. Returns true if safe to proceed. */
+/** Writes any pending edit now and waits for every write to finish. Returns true if safe to proceed.
+ *  After a save already failed (the user was told and is trying again), it tries once more
+ *  and then returns true even if that fails too: the second attempt discards the edit. */
 async function settleAutoSave() {
   if (state.readOnly) return true;
   clearTimeout(autoSaveTimer);
   autoSaveTimer = null;
   if (state.saveState === 'error') {
+    while (saveInFlight || saveQueued) await new Promise(r => setTimeout(r, 25));
+    if (state.settings && state.base && !equal(state.settings, state.base)) await flushAutoSave({ fromSettle: true });
     while (saveInFlight || saveQueued) await new Promise(r => setTimeout(r, 25));
     return true;
   }
@@ -476,6 +497,7 @@ async function loadMouse() {
       api.autostartStatus().catch(() => false),
     ]);
     state.software = swStatus;
+    state.modeSession = swStatus?.session ?? null;
     state.autostart = Boolean(autostart);
     const info = await api.mouseInfo();
     state.info = info;
@@ -699,12 +721,14 @@ function renderLeftLibrary() {
           const isEd = s.macroStudio && s.macroStudio.draft?.id === m.id;
           const modeLbl = MACRO_TYPES.find(t => t.id === m.mode)?.label || m.mode;
           return `
-            <div class="macro-card ${isAsgn || isEd ? 'assigned' : ''}" draggable="true" data-drag-binding='${JSON.stringify(mb)}' data-macro-card="${m.id}">
+            <div class="macro-card ${isAsgn || isEd ? 'assigned' : ''}" draggable="${s.renamingMacro?.id === m.id ? 'false' : 'true'}" data-drag-binding='${JSON.stringify(mb)}' data-macro-card="${m.id}">
               <div class="macro-card-main">
                 <div data-style="min-width:0;">
                   <div class="item-label" data-style="display:flex; align-items:center; gap:6px;">
                     ${meta.color ? `<span data-style="width:7px; height:7px; border-radius:99px; background:${meta.color}; flex-shrink:0;"></span>` : ''}
-                    <span data-style="overflow:hidden; text-overflow:ellipsis;">${esc(m.name)}</span>
+                    ${s.renamingMacro?.id === m.id
+                      ? `<input class="macro-rename" data-rename-macro="${m.id}" type="text" maxlength="32" value="${esc(s.renamingMacro.value)}" />`
+                      : `<span class="macro-name" data-macro-name="${m.id}" title="Click again to rename" data-style="overflow:hidden; text-overflow:ellipsis;">${esc(m.name)}</span>`}
                   </div>
                   <div class="mono item-meta">${esc(modeLbl)} · ${m.steps.length} steps</div>
                 </div>
@@ -1542,6 +1566,7 @@ function render() {
         <div class="ctx-menu" data-style="left:${s.ctxMenu.x}px; top:${s.ctxMenu.y}px;">
           ${s.ctxMenu.type === 'macro' ? `
             <button class="ctx-item" data-ctx-macro="edit">Edit Macro</button>
+            <button class="ctx-item" data-ctx-macro="rename">Rename</button>
             <button class="ctx-item" data-ctx-macro="duplicate">Duplicate</button>
             <div class="ctx-sep"></div>
             <button class="ctx-item danger" data-ctx-macro="delete">Delete Macro</button>
@@ -1605,6 +1630,7 @@ function render() {
     </div>`;
   applyInlineStyles(mount);
 
+  if (state.renamingMacro) focusRenameInput();
   requestAnimationFrame(() => {
     updateConnectors();
     if (state.macroStudio?.recording) {
@@ -1658,6 +1684,41 @@ function closeMacroStudio() {
   if (changed) showToast('Discarded macro edits', { undoFn: () => { state.tab = 'buttons'; state.macroStudio = ms; render(); } });
 }
 /** Trims a name to the 32 UTF-8 bytes the mouse stores, without splitting a character. */
+/* Renaming a macro in the list, without opening its editor */
+let lastNameClick = { id: null, at: 0 };
+function startRename(m) {
+  state.renamingMacro = { id: m.id, value: m.name };
+  render();
+}
+function focusRenameInput() {
+  const el = document.querySelector('[data-rename-macro]');
+  if (!el || document.activeElement === el) return;
+  el.focus();
+  // Select the whole name the first time; after a redraw, keep typing at the end.
+  if (state.renamingMacro.started) el.setSelectionRange(el.value.length, el.value.length);
+  else { el.select(); state.renamingMacro.started = true; }
+}
+async function finishRename(save) {
+  const r = state.renamingMacro;
+  if (!r) return;
+  state.renamingMacro = null;
+  const m = state.macros.find(x => x.id === r.id);
+  const name = truncateUtf8((r.value || '').trim());
+  if (!save || !m || !name || name === m.name) { render(); return; }
+  try {
+    await exclusive(async () => {
+      const saved = await api.saveMacro({ ...clone(m), name }, state.modeSession);
+      state.macros = await api.listMacros();
+      if (state.macroStudio?.draft?.id === saved.id) state.macroStudio.draft.name = saved.name;
+      SFX.bind();
+      showToast(`Renamed to "${saved.name}"`);
+    });
+  } catch (err) {
+    showToast(err?.message || String(err), { err: true });
+  }
+  render();
+}
+
 function truncateUtf8(str, max = 32) {
   const enc = new TextEncoder();
   let out = '';
@@ -1725,7 +1786,7 @@ async function saveCurrentMacroNow() {
     return;
   }
   try {
-    const saved = await api.saveMacro(toSave);
+    const saved = await api.saveMacro(toSave, state.modeSession);
     setMacroMetaFor(saved.id, ms.meta);
     state.macros = await api.listMacros();
     state.macroBackups = await api.listMacroBackups().catch(() => state.macroBackups);
@@ -1742,7 +1803,7 @@ async function deleteMacroNow(id) {
   const target = state.macros.find(x => x.id === id);
   try {
     // The backup file of exactly this erase (null when the sector was already empty).
-    const backupFile = await api.deleteMacro(id);
+    const backupFile = await api.deleteMacro(id, state.modeSession);
     state.macros = await api.listMacros();
     state.macroBackups = await api.listMacroBackups().catch(() => state.macroBackups);
     if (state.macroStudio?.draft?.id === id) state.macroStudio = null;
@@ -1755,7 +1816,7 @@ async function deleteMacroNow(id) {
       {
         undoFn: typeof backupFile === 'string' ? () => exclusive(async () => {
           try {
-            await api.restoreMacroBackup(backupFile);
+            await api.restoreMacroBackup(backupFile, state.modeSession);
             if (oldMeta) { state.macroMeta[id] = oldMeta; saveMacroMeta(state.macroMeta); }
             state.macros = await api.listMacros();
             state.macroBackups = await api.listMacroBackups().catch(() => state.macroBackups);
@@ -1842,6 +1903,7 @@ window.addEventListener('focus', () => {
 });
 
 /* HTML5 Drag & Drop */
+let lastMacroDropOver = false;
 document.addEventListener('dragstart', e => {
   const slotSrc = e.target.closest('[data-drag-slot]');
   if (slotSrc) {
@@ -1850,6 +1912,7 @@ document.addEventListener('dragstart', e => {
     e.dataTransfer.setData('text/plain', 'swap:' + fromSlot);
     e.dataTransfer.effectAllowed = 'move';
     slotSrc.classList.add('dragging');
+    SFX.pick();
     setTimeout(() => document.querySelectorAll('[data-drop-slot]').forEach(el => el.classList.add('drag-ready')), 0);
     return;
   }
@@ -1860,10 +1923,13 @@ document.addEventListener('dragstart', e => {
   e.dataTransfer.setData('text/plain', src.dataset.dragBinding);
   e.dataTransfer.effectAllowed = 'copy';
   src.classList.add('dragging');
+  SFX.pick();
   setTimeout(() => document.querySelectorAll('[data-drop-slot]').forEach(el => el.classList.add('drag-ready')), 0);
 });
 document.addEventListener('dragend', () => {
+  if (state.dragPayload) SFX.cancel(); // let go without a drop (a drop clears the payload)
   state.dragPayload = null;
+  lastMacroDropOver = false;
   state.dropSlot = null;
   document.querySelectorAll('.dragging, .drag-ready, .drop-over').forEach(el => el.classList.remove('dragging', 'drag-ready', 'drop-over'));
   updateConnectors();
@@ -1875,8 +1941,10 @@ document.addEventListener('dragover', e => {
     e.preventDefault();
     e.dataTransfer.dropEffect = 'copy';
     macroDrop.classList.add('drop-over');
+    if (!lastMacroDropOver) { lastMacroDropOver = true; SFX.over(); }
     return;
   } else {
+    lastMacroDropOver = false;
     document.querySelectorAll('[data-macro-drop].drop-over').forEach(el => el.classList.remove('drop-over'));
   }
   const target = e.target.closest('[data-drop-slot]');
@@ -1886,6 +1954,7 @@ document.addEventListener('dragover', e => {
     const idx = Number(target.dataset.dropSlot);
     if (state.dropSlot !== idx) {
       state.dropSlot = idx;
+      SFX.over();
       document.querySelectorAll('[data-drop-slot]').forEach(el => el.classList.toggle('drop-over', Number(el.dataset.dropSlot) === idx));
       updateConnectors();
     }
@@ -1942,6 +2011,12 @@ function eventModBits(e) {
 }
 
 document.addEventListener('keydown', e => {
+  if (e.target.matches?.('[data-rename-macro]')) {
+    if (e.key === 'Enter') { e.preventDefault(); finishRename(true); }
+    else if (e.key === 'Escape') { e.preventDefault(); finishRename(false); }
+    e.stopImmediatePropagation();
+    return;
+  }
   if (holdRenderFor?.type === 'color') releaseRenderHold(); // picker closed without a change
   if (state.macroStudio?.recording) {
     if (e.repeat) return;
@@ -2354,6 +2429,13 @@ document.addEventListener('contextmenu', e => {
   }
 });
 
+// Clicking elsewhere (the input loses focus) keeps the new name, like File Explorer.
+document.addEventListener('focusout', e => {
+  // A redraw also removes the input: that isn't the user leaving it.
+  const el = e.target;
+  if (el.matches?.('[data-rename-macro]') && state.renamingMacro) setTimeout(() => { if (el.isConnected) finishRename(true); }, 0);
+});
+
 document.addEventListener('dblclick', e => {
   const track = e.target.closest('[data-track]');
   if (track && !e.target.closest('[data-stage]') && state.settings && state.settings.dpiStages.length < 5) {
@@ -2437,7 +2519,7 @@ document.addEventListener('click', async e => {
             return;
           }
           const dst = await api.readProfile(addr);
-          await api.saveProfile(addr, dst.settings, state.settings);
+          await api.saveProfile(addr, dst.settings, state.settings, state.modeSession);
           state.backups = await api.listBackups().catch(() => state.backups);
           SFX.bind();
           showToast(`Copied to ${profileName(addr)}`);
@@ -2474,10 +2556,11 @@ document.addEventListener('click', async e => {
     state.ctxMenu = null;
     const m = state.macros.find(x => x.id === id);
     if (act === 'edit' && m) { SFX.click(); openMacroEditor(m, false); }
+    else if (act === 'rename' && m) { SFX.click(); startRename(m); }
     else if (act === 'duplicate' && m) {
       try {
         await exclusive(async () => {
-          const copy = await api.saveMacro({ ...clone(m), id: null, name: truncateUtf8(`${m.name} Copy`) });
+          const copy = await api.saveMacro({ ...clone(m), id: null, name: truncateUtf8(`${m.name} Copy`) }, state.modeSession);
           if (state.macroMeta[m.id]) setMacroMetaFor(copy.id, state.macroMeta[m.id]);
           state.macros = await api.listMacros();
           SFX.bind();
@@ -2537,6 +2620,22 @@ document.addEventListener('click', async e => {
     }
   }
 
+  if (e.target.closest('[data-rename-macro]')) return; // typing a new name
+  const nameEl = e.target.closest('[data-macro-name]');
+  if (nameEl) {
+    const id = Number(nameEl.dataset.macroName);
+    const again = lastNameClick.id === id && performance.now() - lastNameClick.at < 1500;
+    lastNameClick = again ? { id: null, at: 0 } : { id, at: performance.now() };
+    const m = state.macros.find(x => x.id === id);
+    if (again && m) {
+      // The first click opened its editor: close it again if nothing was changed there.
+      const ms = state.macroStudio;
+      if (ms && ms.draft?.id === id && JSON.stringify({ draft: ms.draft, meta: ms.meta }) === ms.fullSnapshot) state.macroStudio = null;
+      SFX.click();
+      startRename(m);
+      return;
+    }
+  }
   const macroCardClick = e.target.closest('[data-macro-card]');
   if (macroCardClick && !e.target.closest('button')) {
     const id = Number(macroCardClick.dataset.macroCard);
@@ -2712,7 +2811,7 @@ document.addEventListener('click', async e => {
           return;
         }
         const [src, dst] = await Promise.all([api.readProfile(state.copyFrom), api.readProfile(state.copyTo)]);
-        await api.saveProfile(state.copyTo, dst.settings, src.settings);
+        await api.saveProfile(state.copyTo, dst.settings, src.settings, state.modeSession);
         if (state.address === state.copyTo) await loadProfile(state.address);
         state.backups = await api.listBackups().catch(() => state.backups);
         SFX.bind();
@@ -2879,7 +2978,18 @@ document.addEventListener('click', async e => {
   if ('winMin' in btn.dataset) { win.minimize(); return; }
   if ('winMax' in btn.dataset) { win.toggleMaximize(); return; }
   // Save a waiting edit first: in software mode the hidden window is closed soon after.
-  if ('winClose' in btn.dataset) { settleAutoSave().finally(() => win.close()); return; }
+  if ('winClose' in btn.dataset) {
+    const failedBefore = state.saveState === 'error';
+    settleAutoSave().then(ok => {
+      // A first failure keeps the window open with the edit; closing again discards it.
+      if (!ok || (!failedBefore && state.saveState === 'error')) {
+        showToast("Couldn't save your last change. Close again to discard it.", { err: true });
+        return;
+      }
+      win.close();
+    }, () => win.close());
+    return;
+  }
   if ('toggleRaw' in btn.dataset) { state.showRaw = !state.showRaw; render(); return; }
   if ('toggleSoftware' in btn.dataset) {
     const next = !state.software.enabled;
@@ -2932,7 +3042,17 @@ document.addEventListener('click', async e => {
     } catch (err) { showToast(err?.message || String(err), { err: true }); }
     return;
   }
-  if ('refresh' in btn.dataset) { exclusive(loadMouse); return; }
+  if ('refresh' in btn.dataset) {
+    exclusive(async () => {
+      const failedBefore = state.saveState === 'error';
+      if (!(await settleAutoSave()) || (!failedBefore && state.saveState === 'error')) {
+        showToast("Couldn't save your last change. Refresh again to discard it.", { err: true });
+        return;
+      }
+      await loadMouse();
+    });
+    return;
+  }
   if (btn.dataset.restoreBackup) {
     const file = btn.dataset.restoreBackup;
     try {
@@ -2944,7 +3064,7 @@ document.addEventListener('click', async e => {
           showToast("Couldn't save your last change before restoring. Try again to continue anyway.", { err: true });
           return;
         }
-        await api.restoreBackup(file);
+        await api.restoreBackup(file, state.modeSession);
         await loadProfile(state.address);
         state.backups = await api.listBackups().catch(() => state.backups);
         SFX.bind();
@@ -2957,7 +3077,7 @@ document.addEventListener('click', async e => {
     const file = btn.dataset.restoreMacroBackup;
     try {
       await exclusive(async () => {
-        await api.restoreMacroBackup(file);
+        await api.restoreMacroBackup(file, state.modeSession);
         state.macros = await api.listMacros();
         state.macroBackups = await api.listMacroBackups().catch(() => state.macroBackups);
         SFX.bind();
@@ -2993,6 +3113,10 @@ function setCustomAccent(hex) {
 }
 
 document.addEventListener('input', e => {
+  if (e.target.matches('[data-rename-macro]') && state.renamingMacro) {
+    state.renamingMacro.value = e.target.value;
+    return;
+  }
   if (e.target.matches('[data-sound-vol]')) {
     state.soundVol = Number(e.target.value);
     localStorage.setItem('ms_sound_vol', String(state.soundVol));
@@ -3087,12 +3211,13 @@ listen('software-status', status => {
   if (!status) return;
   const prev = state.software;
   state.software = status;
-  if (prev && (prev.enabled !== status.enabled || (prev.armed !== status.armed && status.armed))) {
+  const newRun = state.modeSession != null && (status.session ?? 0) !== state.modeSession;
+  if (prev && (newRun || prev.enabled !== status.enabled || (prev.armed !== status.armed && status.armed))) {
     exclusiveLatest('software-status', async () => {
-      // An edit whose save failed gets one more try before the reload replaces it.
-      if (state.saveState === 'error') await flushAutoSave({ fromSettle: true });
-      const lost = state.settings && state.base && !equal(state.settings, state.base);
+      // Pending edits get saved (an earlier failed one gets one more try) before the
+      // reload replaces them; only one that still didn't save is reported as undone.
       await settleAutoSave();
+      const lost = state.settings && state.base && !equal(state.settings, state.base);
       await loadMouse();
       if (lost) showToast("Your last change couldn't be saved, so it was undone.", { err: true });
     });
@@ -3137,7 +3262,10 @@ listen('profile-changed', payload => {
     // The mouse switched profile: finish saving the last edit to the old one first.
     await settleAutoSave();
     if (addr === state.address) return;
+    const lost = state.settings && state.base && !equal(state.settings, state.base);
+    const from = state.address;
     await loadProfile(addr);
+    if (lost) showToast(`Your last change to ${profileName(from)} couldn't be saved, so it was undone.`, { err: true });
     render();
   });
 });

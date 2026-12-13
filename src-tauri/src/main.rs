@@ -37,7 +37,7 @@ mod tests;
 mod worker;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -123,11 +123,13 @@ async fn save_profile(
     address: u16,
     base: Settings,
     settings: Settings,
+    session: Option<u64>,
 ) -> Result<WriteReport, String> {
     let dir = app.backups.clone();
     Ok(app
         .worker
-        .soft_or_mouse(
+        .soft_or_mouse_in(
+            session,
             {
                 let (base, settings) = (base.clone(), settings.clone());
                 move |s, m| {
@@ -223,12 +225,13 @@ fn list_backups(app: State<'_, App>) -> Vec<backup::BackupEntry> {
 /// Onboard mode: writes the backup back to the mouse. Software mode: loads it into the
 /// app's profile with the same number.
 #[tauri::command]
-async fn restore_backup(app: State<'_, App>, file: String) -> Result<WriteReport, String> {
+async fn restore_backup(app: State<'_, App>, file: String, session: Option<u64>) -> Result<WriteReport, String> {
     let dir = app.backups.clone();
     let (address, image) = backup::load(&dir, &file)?;
     Ok(app
         .worker
-        .soft_or_mouse(
+        .soft_or_mouse_in(
+            session,
             move |s, m| {
                 let report = s.restore_profile(address, &image)?;
                 if let Some(m) = m {
@@ -253,11 +256,12 @@ async fn list_macros(app: State<'_, App>) -> Result<Vec<Macro>, String> {
 
 /// Saves `macroDef` (`id: null` for a new one) and returns it as stored, with its `id`.
 #[tauri::command]
-async fn save_macro(app: State<'_, App>, macro_def: Macro) -> Result<Macro, String> {
+async fn save_macro(app: State<'_, App>, macro_def: Macro, session: Option<u64>) -> Result<Macro, String> {
     let dir = app.backups.clone();
     Ok(app
         .worker
-        .soft_or_mouse(
+        .soft_or_mouse_in(
+            session,
             {
                 let def = macro_def.clone();
                 move |s, _| s.save_macro(&def)
@@ -270,11 +274,12 @@ async fn save_macro(app: State<'_, App>, macro_def: Macro) -> Result<Macro, Stri
 /// Erases the macro `id` and returns the backup file of what was erased (for Undo).
 /// Refused while a button still runs it.
 #[tauri::command]
-async fn delete_macro(app: State<'_, App>, id: u16) -> Result<Option<String>, String> {
+async fn delete_macro(app: State<'_, App>, id: u16, session: Option<u64>) -> Result<Option<String>, String> {
     let dir = app.backups.clone();
     Ok(app
         .worker
-        .soft_or_mouse(
+        .soft_or_mouse_in(
+            session,
             move |s, _| s.delete_macro(id),
             move |m| m.delete_macro(id, |sector, old| backup::save_macro_sector(&dir, sector, old)),
         )
@@ -288,12 +293,13 @@ fn list_macro_backups(app: State<'_, App>) -> Vec<backup::MacroBackupEntry> {
 
 /// Puts a macro backup back (onboard: into its sector, whose current bytes are backed up first).
 #[tauri::command]
-async fn restore_macro_backup(app: State<'_, App>, file: String) -> Result<(), String> {
+async fn restore_macro_backup(app: State<'_, App>, file: String, session: Option<u64>) -> Result<(), String> {
     let dir = app.backups.clone();
     let (sector, bytes) = backup::load_macro(&dir, &file)?;
     Ok(app
         .worker
-        .soft_or_mouse(
+        .soft_or_mouse_in(
+            session,
             {
                 let bytes = bytes.clone();
                 move |s, _| s.restore_macro(sector, &bytes)
@@ -315,6 +321,7 @@ fn status_of(s: &Session) -> Status {
         armed: false,
         last_error: s.note.clone(),
         supported: cfg!(windows),
+        session: 0,
     })
 }
 
@@ -399,10 +406,12 @@ fn main_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
     if let Some(w) = app.get_webview_window("main") {
         return Some(w);
     }
-    let config = app.config().app.windows.iter().find(|w| w.label == "main")?.clone();
-    let window = tauri::WebviewWindowBuilder::from_config(app, &config).ok()?.build().ok()?;
-    fit_on_screen(&window, config.width, config.height);
-    Some(window)
+    let mut config = app.config().app.windows.iter().find(|w| w.label == "main")?.clone();
+    // Size and place it before it's built, so it never shows small first and then grows.
+    if let Some((w, h, x, y)) = opening_rect(app, config.width, config.height) {
+        (config.width, config.height, config.x, config.y, config.center) = (w, h, Some(x), Some(y), false);
+    }
+    tauri::WebviewWindowBuilder::from_config(app, &config).ok()?.build().ok()
 }
 
 /// Windows "Text size" (Settings > Accessibility), e.g. 1.15 for 115%. The page grows by
@@ -425,20 +434,18 @@ fn text_scale() -> f64 {
     1.0
 }
 
-/// Sizes the window so the whole page shows (allowing for Windows text size), shrinks it
-/// to the screen it opened on (above the taskbar) if that doesn't fit, and centres it.
-fn fit_on_screen(window: &tauri::WebviewWindow, width: f64, height: f64) {
-    let (width, height) = (width * text_scale(), height * text_scale());
-    let Ok(Some(monitor)) = window.current_monitor().or_else(|_| window.primary_monitor()) else { return };
+/// Window size and place (logical pixels): the page's size grown by Windows text size so
+/// the whole page shows, shrunk to fit above the taskbar, centred on the main screen.
+fn opening_rect(app: &AppHandle, width: f64, height: f64) -> Option<(f64, f64, f64, f64)> {
+    let monitor = app.primary_monitor().ok()??;
     let scale = monitor.scale_factor();
     let area = monitor.work_area();
     let (aw, ah) = (area.size.width as f64 / scale, area.size.height as f64 / scale);
-    let w = width.min(aw - 24.0).max(720.0);
-    let h = height.min(ah - 24.0).max(560.0);
-    let _ = window.set_size(tauri::LogicalSize::new(w, h));
+    let w = (width * text_scale()).min(aw - 24.0).max(720.0);
+    let h = (height * text_scale()).min(ah - 24.0).max(560.0);
     let x = area.position.x as f64 / scale + (aw - w) / 2.0;
     let y = area.position.y as f64 / scale + (ah - h) / 2.0;
-    let _ = window.set_position(tauri::LogicalPosition::new(x, y));
+    Some((w, h, x, y))
 }
 
 fn show_window(app: &AppHandle) {
@@ -449,14 +456,22 @@ fn show_window(app: &AppHandle) {
     }
 }
 
+/// Counts hides, so a timer from an earlier hide can't close the window after it was
+/// shown again and hidden once more (the newer hide gets its own full wait).
+static HIDES: AtomicU64 = AtomicU64::new(0);
+
 /// Hides the window now and closes it a little later if it's still hidden.
 fn hide_to_tray(window: &tauri::Window) {
     let _ = window.hide();
+    let hide = HIDES.fetch_add(1, Ordering::SeqCst) + 1;
     let app = window.app_handle().clone();
     std::thread::spawn(move || {
         std::thread::sleep(FREE_WINDOW_AFTER);
         let handle = app.clone();
         let _ = app.run_on_main_thread(move || {
+            if HIDES.load(Ordering::SeqCst) != hide {
+                return;
+            }
             let Some(w) = handle.get_webview_window("main") else { return };
             if !w.is_visible().unwrap_or(true) && handle.state::<App>().software_on.load(Ordering::SeqCst) {
                 let _ = w.destroy();
@@ -672,11 +687,16 @@ fn install_update_now(app: &AppHandle, version: &str) -> Result<(), String> {
         if state.software_on.load(Ordering::SeqCst) {
             if let Ok(store) = Store::load(&state.store_path) {
                 let soft = state.new_soft(store);
-                let _ = state.worker.session_blocking(Duration::from_secs(3), move |s| {
+                let status = state.worker.session_blocking(Duration::from_secs(3), move |s| {
                     if s.soft.is_none() {
                         s.soft = Some(soft);
                     }
+                    status_of(s)
                 });
+                // A new software-mode run: the page reloads, so its edits go to this one.
+                if let Some(status) = status {
+                    let _ = app.emit("software-status", serde_json::json!(status));
+                }
             }
         }
         return Err(e);
@@ -707,7 +727,7 @@ fn main() {
                 Soft::new(store_path.clone(), backups.clone(), store, input::platform_sink(), emit.clone())
             });
             let state = App {
-                worker: Worker::spawn(open_mouse, soft, note),
+                worker: Worker::spawn(open_mouse, soft, note, Some(emit.clone())),
                 backups,
                 store_path,
                 emit,

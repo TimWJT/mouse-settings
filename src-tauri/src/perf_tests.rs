@@ -177,7 +177,7 @@ fn perf_real_worker() {
             Arc::new(crate::input::NoInput),
             Arc::new(|_: &str, _| {}),
         );
-        let worker = Worker::spawn(open, Some(soft), None);
+        let worker = Worker::spawn(open, Some(soft), None, None);
         let mut waits = Vec::new();
         tauri::async_runtime::block_on(async {
             assert!(worker.session(|s| Ok(s.soft.as_ref().unwrap().armed)).await.unwrap(), "software mode armed");

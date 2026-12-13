@@ -19,7 +19,7 @@ const live = tauri ? makeLiveApi(invoke) : null;
  * Listens for an event from the desktop app; returns a function that stops listening.
  * Events (software mode): `mouse-button-pressed` `{ slot }` (0-based button, as in the
  * button list), `dpi-changed` `{ dpi, stage }`, `profile-changed` `{ address }`,
- * `software-status` `{ enabled, armed, lastError, supported }`. Does nothing in preview.
+ * `software-status` `{ enabled, armed, lastError, supported, session }`. Does nothing in preview.
  */
 export function listen(event, handler) {
   if (!tauri) return () => {};
@@ -165,7 +165,7 @@ const preview = {
     return macroBackups.map(({ data, ...rest }) => rest);
   },
   async softwareStatus() {
-    return { enabled: false, armed: false, lastError: null, supported: false };
+    return { enabled: false, armed: false, lastError: null, supported: false, session: 0 };
   },
   async setSoftwareMode() {
     throw new Error('Software mode needs the desktop app.');
